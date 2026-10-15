@@ -1,0 +1,395 @@
+"""Modelos SQLAlchemy 2.0 — reflejan EXACTAMENTE el schema de
+`migrations/versions/0001_initial.py` (fuente de verdad: la migración SQL ya
+decidida). Este archivo es documentación ejecutable del schema para el resto
+de la capa `application/`, no el mecanismo que crea las tablas — eso lo hace
+Alembic vía `op.execute()` con el DDL crudo (EXCLUDE constraint, columna
+generada y partial indexes no son expresables de forma mantenible con
+`Base.metadata.create_all()`).
+
+Nota deliberada: no se define ninguna relationship() de SQLAlchemy ORM más
+allá de las FKs — el acceso a datos en application/ usa queries explícitas
+(Core/async), no lazy-loading implícito, para que el costo de cada query sea
+visible y no haya N+1 escondidos.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import (
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import BOOLEAN, JSONB, TIMESTAMP, TSTZRANGE, UUID
+from sqlalchemy.dialects.postgresql import ExcludeConstraint
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+def _uuid_pk() -> Mapped[uuid.UUID]:
+    return mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+
+
+class BusinessProfile(Base):
+    __tablename__ = "business_profile"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    timezone: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'America/Bogota'")
+    )
+    whatsapp_provider: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'meta_cloud_api'")
+    )
+    whatsapp_phone_number: Mapped[str | None] = mapped_column(Text)
+    whatsapp_access_token_enc: Mapped[str | None] = mapped_column(Text)
+    whatsapp_webhook_secret_enc: Mapped[str | None] = mapped_column(Text)
+    cal_com_api_key_enc: Mapped[str | None] = mapped_column(Text)
+    cal_com_webhook_secret_enc: Mapped[str | None] = mapped_column(Text)
+    is_active: Mapped[bool] = mapped_column(
+        BOOLEAN, nullable=False, server_default=text("true")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "whatsapp_provider IN ('meta_cloud_api','twilio')",
+            name="business_profile_whatsapp_provider_check",
+        ),
+    )
+
+
+class AdminUser(Base):
+    __tablename__ = "admin_users"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profile.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    email: Mapped[str] = mapped_column(Text, nullable=False)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    role: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'owner'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('owner','staff_admin')", name="admin_users_role_check"
+        ),
+        # idx_admin_users_email_lower (lower(email)) se crea en la migración
+        # como índice funcional — no es representable como columna mapeada
+        # 1:1, se documenta aquí solo como comentario.
+    )
+
+
+class IdempotencyKey(Base):
+    __tablename__ = "idempotency_keys"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    scope: Mapped[str] = mapped_column(Text, nullable=False)
+    response: Mapped[dict | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "scope IN ('wa_in','calcom_evt','booking_create')",
+            name="idempotency_keys_scope_check",
+        ),
+    )
+
+
+class Staff(Base):
+    __tablename__ = "staff"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profile.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    full_name: Mapped[str] = mapped_column(Text, nullable=False)
+    cal_com_user_id: Mapped[str | None] = mapped_column(Text)
+    is_active: Mapped[bool] = mapped_column(
+        BOOLEAN, nullable=False, server_default=text("true")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index(
+            "idx_staff_business_active", "business_id", postgresql_where=text("is_active")
+        ),
+    )
+
+
+class Service(Base):
+    __tablename__ = "services"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profile.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    duration_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    price_cents: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    cal_com_event_type_id: Mapped[str | None] = mapped_column(Text)
+    is_active: Mapped[bool] = mapped_column(
+        BOOLEAN, nullable=False, server_default=text("true")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("duration_minutes > 0", name="services_duration_minutes_check"),
+        CheckConstraint("price_cents >= 0", name="services_price_cents_check"),
+        Index(
+            "idx_services_business_active",
+            "business_id",
+            postgresql_where=text("is_active"),
+        ),
+    )
+
+
+class StaffService(Base):
+    __tablename__ = "staff_services"
+
+    staff_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("staff.id", ondelete="CASCADE"), primary_key=True
+    )
+    service_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("services.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class Customer(Base):
+    __tablename__ = "customers"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profile.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    whatsapp_phone: Mapped[str] = mapped_column(Text, nullable=False)
+    full_name: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "business_id", "whatsapp_phone", name="idx_customers_business_phone"
+        ),
+    )
+
+
+class Appointment(Base):
+    __tablename__ = "appointments"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profile.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    staff_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("staff.id", ondelete="RESTRICT"), nullable=False
+    )
+    customer_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("customers.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    service_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("services.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    starts_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    ends_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    # Columna generada (GENERATED ALWAYS AS ... STORED) — la escribe Postgres,
+    # nunca la aplicación. Se mapea solo para poder LEERLA; cualquier intento
+    # de escritura desde el ORM se ignora a nivel de Postgres de todos modos.
+    time_range: Mapped[str | None] = mapped_column(TSTZRANGE, nullable=True, insert_default=None)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'pending_provider'")
+    )
+    cal_com_booking_uid: Mapped[str | None] = mapped_column(Text)
+    idempotency_key: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("idempotency_keys.key", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("ends_at > starts_at", name="appointments_ends_at_check"),
+        CheckConstraint(
+            "status IN ('pending_provider','confirmed','cancelled','completed',"
+            "'no_show','failed')",
+            name="appointments_status_check",
+        ),
+        Index("idx_appointments_staff_starts", "staff_id", "starts_at"),
+        Index(
+            "idx_appointments_pending_provider",
+            "created_at",
+            postgresql_where=text("status = 'pending_provider'"),
+        ),
+        # EXCLUDE USING gist (staff_id WITH =, time_range WITH &&)
+        #   WHERE status NOT IN ('cancelled','failed')
+        # Este es el invariante central del sistema: dos citas del MISMO staff
+        # no pueden solaparse en el tiempo salvo que una de ellas esté
+        # cancelada o fallida. Ver domain/errors.py::SlotNoLongerAvailableError
+        # y el flujo de idempotencia documentado en el README.
+        ExcludeConstraint(
+            ("staff_id", "="),
+            ("time_range", "&&"),
+            using="gist",
+            where=text("status NOT IN ('cancelled','failed')"),
+            name="appointments_staff_id_time_range_excl",
+        ),
+    )
+
+
+class ConversationState(Base):
+    __tablename__ = "conversation_states"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profile.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    customer_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("customers.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    current_state: Mapped[str] = mapped_column(Text, nullable=False)
+    context: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("business_id", "customer_id", name="conversation_states_business_id_customer_id_key"),
+    )
+
+
+class ReminderLog(Base):
+    __tablename__ = "reminder_log"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    appointment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("appointments.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profile.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    scheduled_for: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'pending'")
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("5")
+    )
+    next_retry_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    sent_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','sending','sent','retrying','failed_permanent',"
+            "'skipped_cancelled')",
+            name="reminder_log_status_check",
+        ),
+        Index(
+            "idx_reminder_log_pending",
+            "scheduled_for",
+            postgresql_where=text("status = 'pending'"),
+        ),
+        Index(
+            "idx_reminder_log_retrying",
+            "next_retry_at",
+            postgresql_where=text("status = 'retrying'"),
+        ),
+    )
+
+
+class WebhookEventLog(Base):
+    __tablename__ = "webhook_events_log"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("business_profile.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("idempotency_keys.key", ondelete="SET NULL")
+    )
+    raw_payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    signature_valid: Mapped[bool] = mapped_column(BOOLEAN, nullable=False)
+    received_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "provider IN ('whatsapp','cal_com')", name="webhook_events_log_provider_check"
+        ),
+    )

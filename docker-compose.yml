@@ -1,0 +1,27 @@
+# Puerto local 5436 (NO 5432, NO 5433) a propósito: en esta máquina ya hay
+# CUATRO instancias nativas de Postgres (Windows services postgresql-x64-13/
+# 15/17/18) ocupando 5432-5435 — verificado con `netstat -ano` el 2026-10-15.
+# El plan original decía "usa 5433 para no chocar con el 5432 global", pero
+# 5433 YA estaba tomado también. 5436 es el primer puerto libre.
+services:
+  postgres:
+    image: postgres:16
+    container_name: quickcita_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-quickcita}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-quickcita_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-quickcita}
+    ports:
+      - "${POSTGRES_PORT:-5436}:5432"
+    volumes:
+      - quickcita_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-quickcita} -d ${POSTGRES_DB:-quickcita}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  quickcita_postgres_data:
