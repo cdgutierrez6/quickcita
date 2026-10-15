@@ -1,6 +1,16 @@
 """MetaCloudApiVerifier: firma válida/invalida y fail-fast de configuración.
 TwilioVerifier: debe fallar explícito (NotImplementedError), nunca fingir
 una validación — ver decisión de negocio #2 en el README.
+
+Movido desde tests/test_signature_verifier.py: los adaptadores concretos
+ahora viven en infrastructure/webhook_signature.py (application/ports/
+solo tiene el Protocol) — ver ese módulo para la justificación de la
+separación de capas.
+
+Ninguno de los dos adaptadores lee `os.environ`: el secreto se inyecta
+explícito por el constructor, como haría el wiring real de la app desde
+`app.config.settings`. El fail-fast se prueba pasando `None`/cadena vacía,
+no desconfigurando una variable de entorno.
 """
 
 from __future__ import annotations
@@ -10,11 +20,8 @@ import hmac
 
 import pytest
 
-from application.ports.signature_verifier import (
-    MetaCloudApiVerifier,
-    SignatureVerificationConfigError,
-    TwilioVerifier,
-)
+from application.ports.signature_verifier import SignatureVerificationConfigError
+from infrastructure.webhook_signature import MetaCloudApiVerifier, TwilioVerifier
 
 
 def _sign(secret: str, body: bytes) -> str:
@@ -42,12 +49,14 @@ def test_meta_verifier_rejects_missing_header() -> None:
     assert verifier.verify(raw_body=b"{}", headers={}) is False
 
 
-def test_meta_verifier_fails_fast_without_secret(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("QUICKCITA_META_APP_SECRET", raising=False)
+def test_meta_verifier_fails_fast_without_secret() -> None:
+    """El adaptador ya no lee QUICKCITA_META_APP_SECRET por su cuenta: el
+    caller (wiring de la app, vía app.config.settings) es quien resuelve el
+    valor y lo inyecta. Si viene None/vacío, falla fail-fast igual que antes."""
     with pytest.raises(SignatureVerificationConfigError):
-        MetaCloudApiVerifier()
+        MetaCloudApiVerifier(app_secret=None)
+    with pytest.raises(SignatureVerificationConfigError):
+        MetaCloudApiVerifier(app_secret="")
 
 
 def test_twilio_verifier_is_explicitly_unimplemented() -> None:

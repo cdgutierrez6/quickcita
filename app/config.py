@@ -1,10 +1,18 @@
-"""Configuración de la aplicación — fail-fast en el arranque.
+"""Configuración de la aplicación — fail-fast en el arranque, y ÚNICA fuente
+de verdad para leer variables de entorno.
 
 `settings = Settings()` se instancia a nivel de módulo: si falta o es
 inválida una variable obligatoria (sobre todo `QUICKCITA_MASTER_KEY`), el
 `import app.config` falla INMEDIATAMENTE con un error claro, en vez de que
 el servicio arranque "bien" y explote la primera vez que alguien intente
 cifrar/descifrar un secreto en producción.
+
+Regla de capas: NINGÚN otro módulo (`infrastructure/crypto.py`,
+`infrastructure/webhook_signature.py`, etc.) lee `os.environ` directamente.
+Todos reciben el valor ya resuelto (y, cuando aplica, ya validado/decodificado
+— ver `master_key_bytes` abajo) por inyección desde `settings`. Esto evita que
+la misma variable (p. ej. `QUICKCITA_MASTER_KEY`) se parsee y valide en dos
+lugares distintos con el riesgo de que se desincronicen.
 """
 
 from __future__ import annotations
@@ -29,6 +37,21 @@ class Settings(BaseSettings):
     # Clave maestra AES-256 (32 bytes) en base64 — ver infrastructure/crypto.py.
     quickcita_master_key: str
 
+    # App Secret global de la app de Meta (Tech Provider, modelo Embedded
+    # Signup multi-tenant — RFC-012, decisión cerrada, ver
+    # application/ports/signature_verifier.py). Opcional a nivel de Settings
+    # porque no todo entorno necesita verificar webhooks de WhatsApp todavía
+    # (p. ej. dev local sin integración); el fail-fast de "lo necesito y no
+    # está" vive en el adaptador que lo consume
+    # (infrastructure/webhook_signature.py::MetaCloudApiVerifier), no aquí.
+    quickcita_meta_app_secret: str | None = None
+
+    # Auth Token de Twilio — reservado para cuando TwilioVerifier deje de
+    # estar pendiente de implementación (decisión de negocio #2). Se agrega
+    # ya el campo en Settings para que, el día que se complete el adaptador,
+    # no haga falta tocar esta capa de configuración.
+    quickcita_twilio_auth_token: str | None = None
+
     @field_validator("quickcita_master_key")
     @classmethod
     def _validate_master_key(cls, value: str) -> str:
@@ -44,6 +67,17 @@ class Settings(BaseSettings):
                 f"{_MASTER_KEY_SIZE_BYTES} bytes; se obtuvieron {len(decoded)}."
             )
         return value
+
+    @property
+    def master_key_bytes(self) -> bytes:
+        """Clave maestra ya decodificada de base64 a bytes crudos.
+
+        Resuelta UNA sola vez aquí (el `field_validator` de arriba ya probó
+        que decodifica a 32 bytes válidos) — `infrastructure/crypto.py` recibe
+        este valor por inyección y no vuelve a leer ni decodificar
+        `QUICKCITA_MASTER_KEY` por su cuenta.
+        """
+        return base64.b64decode(self.quickcita_master_key)
 
 
 settings = Settings()

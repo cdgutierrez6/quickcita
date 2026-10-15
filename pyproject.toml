@@ -41,3 +41,6 @@ packages = ["domain", "application", "infrastructure", "interfaces", "middleware
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+    "integration: requiere un cluster Postgres real desechable (initdb/pg_ctl) — ver tests/integration/conftest.py",
+]
