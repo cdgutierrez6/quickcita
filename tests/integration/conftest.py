@@ -203,3 +203,29 @@ async def db_conn(postgres_cluster: DisposablePostgres) -> AsyncIterator["asyncp
         yield conn
     finally:
         await conn.close()
+
+
+@pytest_asyncio.fixture
+async def db_session(
+    postgres_cluster: DisposablePostgres,
+) -> AsyncIterator["AsyncSession"]:  # noqa: F821
+    """`AsyncSession` real (ORM) nueva por test contra el mismo cluster
+    desechable, usando el mismo motor async (asyncpg) que `migrations/env.py`.
+
+    Existe por separado de `db_conn` (asyncpg crudo) a propósito: los tests
+    de este módulo que insertaban vía SQL manual nunca pasaban por el Unit of
+    Work de SQLAlchemy, así que no podían detectar un mapeo incorrecto en
+    `infrastructure/db/models.py` (ver
+    `TestAppointmentOrmInsert` en `test_db_invariants.py`) — ese es
+    exactamente el hueco que REGLA #9 pide cerrar con un test, no con un
+    comentario."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    engine = create_async_engine(postgres_cluster.dsn_asyncpg)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with session_factory() as session:
+        try:
+            yield session
+        finally:
+            await session.rollback()
+    await engine.dispose()

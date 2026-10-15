@@ -19,6 +19,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     CheckConstraint,
+    Computed,
     ForeignKey,
     Index,
     Integer,
@@ -253,15 +254,29 @@ class Appointment(Base):
     starts_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     ends_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     # Columna generada (GENERATED ALWAYS AS ... STORED) — la escribe Postgres,
-    # nunca la aplicación. Se mapea solo para poder LEERLA; cualquier intento
-    # de escritura desde el ORM se ignora a nivel de Postgres de todos modos.
+    # nunca la aplicación. `Computed(...)` (no `insert_default=None`) es lo
+    # que le dice a SQLAlchemy que esta columna es server-generated: con
+    # `insert_default=None` el ORM mandaba `time_range = NULL` EXPLÍCITO en
+    # el INSERT (confirmado contra Postgres real: revienta con
+    # `asyncpg.exceptions.GeneratedAlwaysError`, "cannot insert a
+    # non-DEFAULT value into column ... generated column" — Postgres
+    # rechaza cualquier valor explícito, incluido NULL, en una columna
+    # GENERATED ALWAYS). Con `Computed`, SQLAlchemy omite la columna del
+    # INSERT y la repuebla leyendo el valor real que Postgres calculó (ver
+    # test ORM real: tests/integration/test_db_invariants.py::
+    # TestAppointmentOrmInsert). La expresión pasada a `Computed` es
+    # documentación — Postgres ya la tiene fija en la columna desde la
+    # migración 0001 (DDL vía op.execute(), ver docstring del módulo); esto
+    # NO reemite DDL ni intenta recrear la columna.
     # TSTZRANGE no devuelve un str: el dialecto postgresql de SQLAlchemy lo
     # deserializa como `Range[datetime]` (sqlalchemy.dialects.postgresql.Range)
     # tanto con psycopg como con asyncpg — tipearlo como `str | None` era
     # incorrecto y rompía cualquier código que leyera esta columna esperando
     # `.lower`/`.upper` en vez de operaciones de string.
     time_range: Mapped[Range[datetime] | None] = mapped_column(
-        TSTZRANGE, nullable=True, insert_default=None
+        TSTZRANGE,
+        Computed("tstzrange(starts_at, ends_at, '[)')"),
+        nullable=True,
     )
     status: Mapped[str] = mapped_column(
         Text, nullable=False, server_default=text("'pending_provider'")

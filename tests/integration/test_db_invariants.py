@@ -25,6 +25,9 @@ from datetime import datetime, timezone
 
 import asyncpg
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from infrastructure.db.models import Appointment, BusinessProfile, Customer, Service, Staff
 
 pytestmark = pytest.mark.integration
 
@@ -183,6 +186,60 @@ class TestIdempotencyKeyAtomicClaim:
             key,
         )
         assert len(second_claim) == 0
+
+
+class TestAppointmentOrmInsert:
+    """Regresión del bug confirmado contra Postgres real: `Appointment.time_range`
+    (infrastructure/db/models.py) estaba mapeada con `insert_default=None` en
+    vez de `sqlalchemy.Computed(...)`. SQLAlchemy traducía eso en un INSERT
+    que mandaba `time_range = NULL` explícito, y Postgres rechaza cualquier
+    valor explícito (incluido NULL) en una columna `GENERATED ALWAYS AS (...)
+    STORED` con `asyncpg.exceptions.GeneratedAlwaysError`.
+
+    Los tests de arriba (`_insert_appointment`) insertan con SQL crudo vía
+    asyncpg, sin pasar nunca por el Unit of Work del ORM — por eso nunca
+    detectaron el bug. Este test inserta el `Appointment` vía el ORM real
+    (`AsyncSession.add(...)` + `await session.flush()`), el mismo camino que
+    usará el código de aplicación en producción."""
+
+    async def test_insert_appointment_via_orm_populates_time_range(
+        self, db_session: AsyncSession
+    ) -> None:
+        starts_at = datetime(2026, 11, 3, 9, 0, tzinfo=timezone.utc)
+        ends_at = datetime(2026, 11, 3, 9, 30, tzinfo=timezone.utc)
+
+        business = BusinessProfile(name=f"Test Biz {uuid.uuid4()}")
+        db_session.add(business)
+        await db_session.flush()
+
+        staff = Staff(business_id=business.id, full_name="Staff ORM")
+        service = Service(
+            business_id=business.id, name="Servicio ORM", duration_minutes=30
+        )
+        customer = Customer(
+            business_id=business.id,
+            whatsapp_phone=f"+57300{uuid.uuid4().int % 10_000_000:07d}",
+        )
+        db_session.add_all([staff, service, customer])
+        await db_session.flush()
+
+        appointment = Appointment(
+            business_id=business.id,
+            staff_id=staff.id,
+            customer_id=customer.id,
+            service_id=service.id,
+            starts_at=starts_at,
+            ends_at=ends_at,
+        )
+        db_session.add(appointment)
+        # Antes del fix: esto reventaba con
+        # asyncpg.exceptions.GeneratedAlwaysError.
+        await db_session.flush()
+        await db_session.refresh(appointment)
+
+        assert appointment.time_range is not None
+        assert appointment.time_range.lower == starts_at
+        assert appointment.time_range.upper == ends_at
 
 
 class TestAdminUserEmailCaseInsensitiveUniqueness:
