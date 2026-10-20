@@ -1,23 +1,34 @@
-"""FastAPI app factory — v1 mínima: solo healthcheck.
+"""FastAPI app factory.
 
 Topología de procesos (decisión de negocio #1, ya tomada): el cron de
 reconciliación y el worker de recordatorios corren en el MISMO proceso que
 esta API para v1 (greenfield, bajo volumen). Ese scheduler se añade en una
 iteración posterior de este archivo (p. ej. con un lifespan de FastAPI que
-arranque un task en background) — no se improvisa aquí todavía.
+arranque un task en background) — no se improvisa aquí todavía (RFC-008b).
 """
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import FastAPI
+from sqlalchemy import text
 
 # Importar settings aquí dispara el fail-fast de configuración (incluyendo
 # QUICKCITA_MASTER_KEY) en el momento en que se crea la app, no en el primer
 # request.
 from app.config import settings
+from infrastructure.db.session import engine
+from infrastructure.logging_config import configure_json_logging
+from interfaces.http.webhooks.calcom_webhook import router as calcom_webhook_router
+from interfaces.http.webhooks.whatsapp_webhook import router as whatsapp_webhook_router
+
+logger = logging.getLogger("quickcita.app")
 
 
 def create_app() -> FastAPI:
+    configure_json_logging()
+
     app = FastAPI(
         title="QuickCita API",
         version="0.1.0",
@@ -25,9 +36,45 @@ def create_app() -> FastAPI:
 
     @app.get("/health", tags=["infra"])
     async def health() -> dict[str, str]:
-        """Liveness check. Deliberadamente no toca la base de datos: eso es
-        trabajo de un /ready separado cuando exista (todavía no, v1 mínima)."""
-        return {"status": "ok", "environment": settings.environment}
+        """Liveness + chequeo real de conexión a DB (RFC-011) — antes era
+        un "ok" estático que nunca podía fallar; ahora hace un `SELECT 1`
+        real contra Postgres. Si la DB no responde, devuelve
+        `status: "degraded"` en vez de reventar con un 500 sin contexto."""
+        try:
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+            db_status = "ok"
+        except Exception as exc:  # noqa: BLE001 — cualquier fallo de DB es "degraded", el detalle va al log.
+            logger.error("health_check_db_failed", extra={"error": str(exc)})
+            db_status = "error"
+
+        return {
+            "status": "ok" if db_status == "ok" else "degraded",
+            "environment": settings.environment,
+            "database": db_status,
+        }
+
+    app.include_router(calcom_webhook_router)
+    app.include_router(whatsapp_webhook_router)
+
+    if settings.internal_api_enabled:
+        # Fail-fast: pedir habilitar el router de onboarding sin configurar
+        # la clave que lo protege dejaría un endpoint que crea admin_users
+        # efectivamente abierto (require_internal_api_key siempre lo
+        # rechazaría con 401, pero habilitar el flag sin clave es
+        # casi con certeza un error de configuración, no una decisión
+        # deliberada de "quiero que nadie pueda usarlo nunca").
+        if not settings.quickcita_internal_api_key:
+            raise RuntimeError(
+                "internal_api_enabled=True pero quickcita_internal_api_key no está "
+                "configurada. Configúrala antes de habilitar el router de onboarding."
+            )
+        from interfaces.http.internal.onboarding_router import router as onboarding_router
+
+        app.include_router(onboarding_router)
+        logger.info("internal_onboarding_router_montado")
+    else:
+        logger.info("internal_onboarding_router_no_montado")
 
     return app
 

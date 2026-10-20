@@ -18,6 +18,9 @@ build/
 # Docker / datos locales
 postgres-data/
 
+# Stub de WhatsApp (RFC-006 bloqueado) — outbox local, nunca se commitea
+var/
+
 # Editor / OS
 .vscode/
 .idea/
