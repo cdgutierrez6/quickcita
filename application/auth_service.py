@@ -193,6 +193,55 @@ def _prune_sliding_window(
     return [t for t in attempts if t > cutoff]
 
 
+class IpRateLimiter:
+    """Ventana deslizante en memoria, por IP del cliente — SIN email.
+
+    Mismo propósito que `EmailRateLimiter` pero con la clave de
+    agrupación invertida: ahí el ataque que importa frenar es "¿cuántos
+    emails le llegaron a esta víctima?" (sin importar desde qué IP se
+    pidieron); aquí es "¿cuántas solicitudes salieron de esta IP?" (sin
+    importar a qué email apuntaron) — cierra el otro lado del mismo
+    problema (hallazgo de hardening, MEDIO): `EmailRateLimiter` solo, por
+    sí mismo, nunca frena a un atacante que reparte sus intentos entre
+    MUCHOS emails distintos (cada email nuevo empieza su propio contador
+    en cero) — una sola IP podría escanear/enumerar la base completa de
+    `admin_users` probando un email tras otro sin chocar jamás contra
+    ese límite. Mismo principio direccional que las dos ventanas de
+    `LoginRateLimiter` (ver ese docstring), aplicado aquí como DOS
+    limitadores independientes en vez de un único contador con dos
+    claves, porque a diferencia del login no existe una clave compuesta
+    `ip:email` en este flujo (el 429 debe tener el mismo timing exista o
+    no el email, ver `EmailRateLimiter`).
+
+    `POST /api/v1/auth/password-reset/request` (ver
+    `interfaces/http/admin/auth_router.py`) consulta AMBOS limitadores
+    (`password_reset_rate_limiter` + `password_reset_ip_rate_limiter`)
+    antes de saber si el email existe.
+
+    Reusa `_prune_sliding_window` (única fuente de verdad de la poda,
+    REGLA #9) en vez de reimplementarla — misma limitación v1-simple
+    documentada en `LoginRateLimiter` (en memoria, un diccionario por
+    proceso, sin Redis), no repetida aquí."""
+
+    def __init__(self, *, max_attempts: int, window: timedelta) -> None:
+        self._max_attempts = max_attempts
+        self._window = window
+        self._attempts: dict[str, list[datetime]] = {}
+
+    def check_and_record(self, client_ip: str, *, now: datetime | None = None) -> None:
+        now = now or _utcnow()
+        attempts = _prune_sliding_window(
+            self._attempts.get(client_ip, []), window=self._window, now=now
+        )
+        if len(attempts) >= self._max_attempts:
+            self._attempts[client_ip] = attempts
+            raise RateLimitExceededError(
+                f"demasiadas solicitudes de reset de password para ip={client_ip!r}"
+            )
+        attempts.append(now)
+        self._attempts[client_ip] = attempts
+
+
 class EmailRateLimiter:
     """Ventana deslizante en memoria, por email normalizado — SIN IP.
 
@@ -247,6 +296,14 @@ login_rate_limiter = LoginRateLimiter()
 # sin límite, cualquiera podría bombardear el correo de un admin
 # repitiendo este POST.
 password_reset_rate_limiter = EmailRateLimiter(max_attempts=5, window=timedelta(hours=1))
+# IP-only (hardening, MEDIO) — mirror de `password_reset_rate_limiter`
+# pero agrupado por IP sin importar el email (ver docstring de
+# `IpRateLimiter`). Más laxo que el email-only (20 vs 5) a propósito: una
+# IP compartida real (oficina, NAT de varios empleados) puede generar
+# varias solicitudes legítimas de distintos admins; igual de bajo que
+# para que escanear mecánicamente la base completa de emails desde una
+# sola IP sea impracticable mucho antes de completarla.
+password_reset_ip_rate_limiter = IpRateLimiter(max_attempts=20, window=timedelta(hours=1))
 
 
 def rate_limit_key(*, client_ip: str, email: str) -> str:
@@ -404,28 +461,46 @@ async def get_owner_contact_email(session: AsyncSession, business_id: UUID) -> s
 # --------------------------------------------------------------------- #
 
 
+@dataclass(frozen=True, slots=True)
+class PasswordResetEmailJob:
+    """Lo que `request_password_reset` devuelve cuando el `admin_user`
+    existe — el caller (`auth_router.py`) lo agenda con
+    `BackgroundTasks.add_task(deliver_password_reset_email, job)` DESPUÉS
+    de responder 202 (ver docstring de `deliver_password_reset_email` para
+    el porqué)."""
+
+    admin_user_id: UUID
+    to_email: str
+    reset_link: str
+
+
 async def request_password_reset(
     session: AsyncSession, *, email: str, reset_link_base: str
-) -> None:
+) -> PasswordResetEmailJob | None:
     """`POST /api/v1/auth/password-reset/request`. El caller (router)
     SIEMPRE responde 202 genérico sin importar qué devuelve esta función
     — nunca revela si el email existe (mismo principio que
     `authenticate`). El rate limit por email (`password_reset_rate_limiter`)
-    se consulta en el router ANTES de llegar aquí, para que el 429 tenga
-    el MISMO timing exista o no la cuenta.
+    y por IP (`password_reset_ip_rate_limiter`) se consultan en el router
+    ANTES de llegar aquí, para que el 429 tenga el MISMO timing exista o
+    no la cuenta.
 
     Si el `admin_user` existe: genera un token de alta entropía
     (`secrets.token_urlsafe`), guarda SOLO su hash sha256 (ver docstring
     de `infrastructure/db/models.py::PasswordResetToken` — no es un
-    password, es un token de 256 bits), y manda el email con el link
-    armado (`reset_link_base` + `?token=...`, ambos parámetros resueltos
-    por el caller — esta función nunca lee `app.config.settings`
-    directamente, regla de capas del resto de `application/`).
+    password, es un token de 256 bits), arma el link (`reset_link_base` +
+    `?token=...`, ambos parámetros resueltos por el caller — esta función
+    nunca lee `app.config.settings` directamente, regla de capas del
+    resto de `application/`) y devuelve un `PasswordResetEmailJob` — YA
+    NO manda el email ella misma (hardening, MEDIO/seguridad: ver
+    docstring de `deliver_password_reset_email` para el canal de timing
+    que esto cierra).
 
     Si NO existe: no toca la DB en absoluto — ni siquiera un `INSERT`
     descartado, para no dejar ningún rastro distinguible entre "existe" y
     "no existe" más allá del propio contenido de la respuesta (que ya es
-    idéntico)."""
+    idéntico) — y devuelve `None`, para que el router no agende ningún
+    envío."""
     result = await session.execute(
         select(AdminUser.id, AdminUser.email).where(
             func.lower(AdminUser.email) == _normalize_email(email)
@@ -433,7 +508,7 @@ async def request_password_reset(
     )
     row = result.first()
     if row is None:
-        return
+        return None
 
     admin_user_id, real_email = row
     raw_token = secrets.token_urlsafe(_PASSWORD_RESET_TOKEN_BYTES)
@@ -447,24 +522,46 @@ async def request_password_reset(
     await session.commit()
 
     reset_link = f"{reset_link_base.rstrip('/')}?token={raw_token}"
+    return PasswordResetEmailJob(
+        admin_user_id=admin_user_id, to_email=real_email, reset_link=reset_link
+    )
+
+
+async def deliver_password_reset_email(job: PasswordResetEmailJob) -> None:
+    """Envía el email de `job` — pensado para correr como
+    `fastapi.BackgroundTasks` DESPUÉS de que el router ya mandó el 202
+    (ver `interfaces/http/admin/auth_router.py::request_password_reset`).
+
+    Hardening (hallazgo del security-auditor, MEDIO): aunque
+    `send_password_reset_email` ya corría en `asyncio.to_thread` (no
+    bloqueaba el event loop), seguía corriendo DENTRO del ciclo
+    request/response — así que el tiempo HASTA el 202 seguía dependiendo
+    de si había un email real que mandar: existía -> la respuesta
+    esperaba hasta 10s de SMTP; no existía -> respondía de inmediato. Esa
+    diferencia de LATENCIA es en sí misma un canal de timing que delata
+    si la cuenta existe, el mismo tipo de fuga que el 401 genérico de
+    `authenticate` y el 429 de mismo-timing de `EmailRateLimiter` ya
+    cierran por otros lados — dejar este abierto los volvía inútiles. Con
+    `BackgroundTasks`, el 202 sale ANTES de que este código corra, así
+    que el tiempo de respuesta ya no puede distinguir los dos casos (ver
+    `tests/integration/test_admin_password_reset.py::test_the_http_response_is_sent_before_the_background_email_delivery_runs`).
+
+    Un fallo de envío acá YA NO puede afectar ninguna respuesta HTTP (ya
+    se mandó) — se loguea con el `admin_user_id` (nunca el token crudo)
+    para que alguien pueda investigar/reenviar manualmente, mismo
+    principio que antes."""
     try:
         # `send_password_reset_email` es síncrona (smtplib, hasta 10s de
         # timeout) — correrla directo bloquearía el event loop completo,
         # mismo motivo que `asyncio.to_thread(send_alert_email, ...)` en
         # `application/booking_use_case.py`.
         await asyncio.to_thread(
-            send_password_reset_email, to_email=real_email, reset_link=reset_link
+            send_password_reset_email, to_email=job.to_email, reset_link=job.reset_link
         )
     except EmailSendError as exc:
-        # El token YA quedó guardado (commit de arriba) — un fallo del
-        # envío NUNCA debe filtrarse al cliente HTTP (seguiría
-        # respondiendo 202 genérico) ni tumbar el flujo, mismo principio
-        # que `infrastructure/alerting.py::send_alert_email`. Se loguea
-        # con el admin_user_id (nunca el token crudo) para que alguien
-        # pueda investigar/reenviar manualmente si hace falta.
         logger.error(
             "password_reset_email_failed",
-            extra={"admin_user_id": str(admin_user_id), "error": str(exc)},
+            extra={"admin_user_id": str(job.admin_user_id), "error": str(exc)},
         )
 
 
@@ -485,8 +582,24 @@ async def confirm_password_reset(
     cierra también, no solo cambia el password."""
     token_hash = _hash_token(raw_token)
     now = _utcnow()
+    # `.with_for_update()` bloqueante — mismo patrón TOCTOU ya cerrado en
+    # `staff_service.py::_lock_owned_staff` y
+    # `services_catalog_service.py::_lock_and_count_active_services`, que
+    # se había quedado sin aplicar aquí (hallazgo del juez, MAYOR): sin
+    # el lock, dos confirmaciones concurrentes con el MISMO token raw
+    # (p. ej. el link de reset abierto en dos pestañas, o un reintento de
+    # red duplicado) podían leer las DOS `used_at=None` al mismo tiempo,
+    # pasar el chequeo de abajo, y las DOS terminar con 204 — dejando el
+    # password en un estado ambiguo entre dos valores nuevos distintos y
+    # el token "usado dos veces". Con el lock, la segunda transacción
+    # espera a que la primera comitee y relee `used_at` YA actualizado ->
+    # choca con `PasswordResetTokenInvalidError` (400) sin importar cuál
+    # gane la carrera — ver
+    # `tests/integration/test_admin_password_reset.py::test_concurrent_confirm_with_the_same_token_only_one_succeeds`.
     result = await session.execute(
-        select(PasswordResetToken).where(PasswordResetToken.token_hash == token_hash)
+        select(PasswordResetToken)
+        .where(PasswordResetToken.token_hash == token_hash)
+        .with_for_update()
     )
     token_row = result.scalar_one_or_none()
     if (

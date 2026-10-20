@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -155,23 +155,39 @@ async def me(
 @router.post("/password-reset/request", status_code=202)
 async def request_password_reset(
     payload: PasswordResetRequestRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
 ) -> None:
     """SIEMPRE 202 genérico — nunca revela si el email existe (mismo
-    principio que `/login`). El rate limit (solo-email, ver
-    `auth_service.password_reset_rate_limiter`) se consulta ANTES de
-    saber si el email existe, para que el 429 tenga el MISMO timing en
-    ambos casos (de otro modo, un 429 que solo aparece para emails reales
-    sería en sí mismo una forma de enumeración de usuarios)."""
+    principio que `/login`). Dos rate limits, los DOS consultados ANTES
+    de saber si el email existe (mismo motivo de timing-uniforme que ya
+    cubría el de email): `password_reset_rate_limiter` (solo-email) y
+    `password_reset_ip_rate_limiter` (solo-IP, hardening MEDIO — ver su
+    docstring en `application/auth_service.py`: sin él, una sola IP podía
+    escanear/enumerar la base completa de emails probando uno tras otro,
+    porque el límite por email nunca se agota si cada intento usa un
+    email distinto).
+
+    El envío del email se agenda con `BackgroundTasks` en vez de
+    esperarlo aquí (hardening MEDIO/seguridad — ver docstring de
+    `auth_service.deliver_password_reset_email`): así el 202 sale de
+    inmediato sin importar si el `admin_user` existe, cerrando el canal
+    de timing que antes delataba su existencia por la LATENCIA de la
+    respuesta."""
+    client_ip = _client_ip(request)
     try:
         auth_service.password_reset_rate_limiter.check_and_record(payload.email)
+        auth_service.password_reset_ip_rate_limiter.check_and_record(client_ip)
     except RateLimitExceededError:
         raise HTTPException(status_code=429, detail="too_many_attempts") from None
 
     reset_link_base = f"{settings.panel_base_url.rstrip('/')}/reset-password"
-    await auth_service.request_password_reset(
+    job = await auth_service.request_password_reset(
         session, email=payload.email, reset_link_base=reset_link_base
     )
+    if job is not None:
+        background_tasks.add_task(auth_service.deliver_password_reset_email, job)
     return None
 
 
