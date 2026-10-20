@@ -226,16 +226,114 @@ pytest -m "not integration" tests/  # solo unitarios, sin tocar Postgres
     ese comando específico; el log real del servidor se captura por
     separado vía `-l server.log`).
 
-## Qué falta (siguiente iteración, no cubierto en esta tarea)
+## RFC-003/004/005/010/011/013 (esta tarea)
 
-- Endpoints HTTP reales (`interfaces/http/`): webhook de WhatsApp, webhook de
-  Cal.com, creación de citas, CRUD de staff/services/admin.
-- `middleware/`: auth de `admin_users`, rate limiting, correlation id.
-- Cron de reconciliación + worker de recordatorios (requieren la migración
-  `0002` de `provider_retry_count`).
-- `CalComVerifier` (firma por-tenant, decisión F) — fuera de alcance de esta
-  tarea (solo se pidió Meta + Twilio, decisión H).
+**Puertos** (`application/ports/`, solo `Protocol`): `booking_provider.py`
+(`BookingProvider`) y `messaging_provider.py` (`MessagingProvider`) — mismo
+patrón de capas que `signature_verifier.py`. Value objects (`TimeSlot`,
+`DateRange`, `BookingResult`) en `domain/value_objects.py`, no en el puerto.
+
+**`domain/conversation.py`** (RFC-004): máquina de estados de la
+conversación de WhatsApp, lógica PURA (`transition()`: `(estado, evento,
+context, guards) -> (estado_nuevo, context_nuevo, efectos)`), sin IO. Los 19
+casos de la tabla de transiciones + 2 resoluciones de diseño necesarias para
+hacerla ejecutable (`context.flow_intent` para distinguir "cancelar" de
+"reprogramar" al reusar `eligiendo_cita_a_cancelar`; fallback de robustez
+para combinaciones (estado, evento) no definidas) — documentado en el
+docstring del módulo. Cobertura completa en `tests/test_conversation.py`
+(35 tests), con `FakeBookingProvider`/`FakeMessagingProvider`
+(`tests/fakes.py`, reusados también por los tests de `application/`).
+
+**`infrastructure/calcom/calcom_client.py`** (RFC-003): `BookingProvider`
+real contra Cal.com v2. ⚠️ **NO probado end-to-end contra una cuenta real**
+(no existe cuenta todavía — bloqueador externo); probado con HTTP mockeado
+(`httpx.MockTransport`, `tests/test_calcom_client.py`). Gaps documentados en
+el docstring del módulo: shape exacto de `GET /v2/slots` y `attendee` en
+`POST /v2/bookings` sin confirmar, filtro de `find_booking_by_metadata` es
+"mejor esfuerzo" del lado del cliente, y el email del attendee se sintetiza
+(`wa-<teléfono>@quickcita.invalid`) porque Cal.com lo exige pero los
+clientes de WhatsApp solo dan teléfono.
+
+**`application/booking_use_case.py`** (RFC-003/008a): los 4 pasos EXACTOS
+ya diseñados (ver "Idempotencia de `booking_create`" arriba) — probado
+contra Postgres real en `tests/integration/test_booking_use_case.py`
+(happy path, retry idempotente, slot ya tomado, claim en vuelo, falla del
+proveedor). Al confirmar, llama a `application/reminder_service.py::
+create_reminders_for_appointment`.
+
+**`application/cancellation_use_case.py`**: cancela en Cal.com primero,
+luego cierra localmente (`appointments.status='cancelled'` +
+`reminder_log` pendientes a `skipped_cancelled`) en una sola operación.
+
+**`application/reconciliation_service.py`** (RFC-008b, función sola — el
+cron real NO se implementó, ver abajo): `reconcile_pending_appointments()`
+atiende `appointments` `pending_provider` viejas, pregunta a Cal.com vía
+`find_booking_by_metadata` y confirma o marca `failed` + alerta.
+
+**`application/reminder_service.py`** (RFC-008a): creación de
+`reminder_log` (h24/h2, salta los que ya quedaron en el pasado), selección
+de debidos (`due_reminders_query`, función PURA que solo construye el
+`Select`; `claim_due_reminders` la ejecuta con `FOR UPDATE SKIP LOCKED`),
+envío vía `MessagingProvider`, y política de reintentos B (`[5,20,80,240]`
+min, máx 5 intentos, `failed_permanent` si la cita ya pasó —
+`compute_retry_outcome`, función pura).
+
+**`infrastructure/whatsapp/stub_messaging_provider.py`** (RFC-006
+bloqueado): persiste en un `.jsonl` lo que habría enviado, nunca toca una
+API real.
+
+**`infrastructure/calcom/calcom_webhook_signature.py`** +
+**`interfaces/http/webhooks/calcom_webhook.py`** (RFC-013): `POST
+/webhooks/calcom/{business_id}` — 404 genérico si el negocio no existe, 401
+si la firma `X-Cal-Signature-256` (HMAC-SHA256 hex plano, **sin verificar
+contra Cal.com real**, ver docstring) es inválida. Idempotencia vía
+`idempotency_keys` (`scope='calcom_evt'`) con el mismo patrón claim+response
+de `booking_create` (bug real marcado por el `llm-judge`, corregido): el
+evento solo se considera resuelto cuando el handler termina con éxito
+completo — si murió a mitad de camino, la redelivery se reprocesa en vez de
+quedar `duplicate_ignored` para siempre. Maneja `BOOKING_CANCELLED`/
+`BOOKING_RESCHEDULED`; `create_reminders_for_appointment` tras un reschedule
+nunca propaga su falla (ya es un hecho consumado, se loguea + alerta
+RFC-011).
+
+**`interfaces/http/webhooks/whatsapp_webhook.py`** (RFC-005, solo
+recepción): `GET` responde el challenge de verificación de Meta; `POST`
+valida `X-Hub-Signature-256` con `MetaCloudApiVerifier` (ya existía) y
+**siempre responde 200** (a diferencia de Cal.com — decisión propia de
+cada RFC, ver docstring). RFC-006/007 (envío + despacho a la máquina de
+estados) siguen bloqueados; el punto de conexión futuro está comentado
+explícito en el código.
+
+**`interfaces/http/internal/onboarding_router.py`** (RFC-010): `POST
+/internal/v1/businesses` protegido por `X-Internal-Api-Key`. `app/main.py`
+solo lo monta si `INTERNAL_API_ENABLED=true` **y** hay una
+`QUICKCITA_INTERNAL_API_KEY` configurada (fail-fast si se pide habilitar
+sin clave). Password hasheado con argon2id (`argon2-cffi`, ya en deps).
+
+**RFC-011 (observabilidad)**: `GET /health` ahora hace un `SELECT 1` real
+contra Postgres (antes era un "ok" estático) — ver
+`tests/test_health.py`/`tests/integration/test_health_integration.py`.
+Logging JSON estructurado sin dependencia nueva
+(`infrastructure/logging_config.py`, un `logging.Formatter` de la librería
+estándar). `infrastructure/alerting.py::send_alert_email` (SMTP simple,
+nunca lanza — ver `tests/test_alerting.py`).
+
+### Gaps abiertos de esta tarea (señalados, no resueltos por decisión unilateral)
+
+- **El cron/scheduler real** que invoque `reconcile_pending_appointments` y
+  `send_due_reminders` periódicamente (RFC-008b) **no se implementó** — solo
+  las funciones que ese scheduler llamará. Decisión de negocio #1 (mismo
+  proceso que la API) sigue sin tocar.
+- **RFC-006/007 (envío real de WhatsApp + despacho a la máquina de
+  estados)** siguen bloqueados (cotización de BSP pendiente) — `domain/
+  conversation.py` está completo y probado, pero nada lo invoca todavía
+  desde un webhook real.
+- `CalComClient`/`CalComWebhookVerifier` **no probados contra una cuenta
+  real de Cal.com** — ver los docstrings de ambos módulos para el detalle
+  exacto de qué se asumió y qué hay que confirmar primero.
+- `middleware/`: auth de `admin_users` para endpoints protegidos más allá
+  del internal API key, rate limiting, correlation id — no cubierto.
 - Revisión de `tech-lead-senior` + `senior-security-auditor` +
-  `senior-qa-engineer` en paralelo → `llm-judge` sobre este código (REGLA #3)
-  — no se corrió en esta tarea, que fue específicamente la implementación de
-  `backend-senior`.
+  `senior-qa-engineer` en paralelo → `llm-judge` sobre este código (REGLA
+  #3) — no se corrió en esta tarea, que fue específicamente la
+  implementación de `backend-senior`.

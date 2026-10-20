@@ -272,3 +272,83 @@ async def db_session(
         finally:
             await session.rollback()
     await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def session_factory(
+    postgres_cluster: DisposablePostgres,
+) -> AsyncIterator["async_sessionmaker"]:  # noqa: F821
+    """`async_sessionmaker` (no una sola `AsyncSession`) para los casos de
+    uso de `application/` (RFC-003/004/008) que abren VARIAS sesiones
+    cortas de vida propia a lo largo de un mismo flujo (ver
+    `application/booking_use_case.py`: PASO 0/1/3 son 3 sesiones
+    distintas) — `db_session` de arriba da una sola sesión por test, que
+    no alcanza para probar ese patrón contra Postgres real.
+
+    `poolclass=NullPool`: los tests HTTP de `interfaces/http/` (p. ej.
+    `tests/integration/test_calcom_webhook.py`) usan
+    `fastapi.testclient.TestClient`, que corre el ASGI app en su PROPIO
+    event loop (un portal/hilo de `anyio`), distinto del loop de
+    pytest-asyncio donde corre el resto del test. Con el pool por defecto
+    de SQLAlchemy, una conexión `asyncpg` abierta en un loop y reusada
+    desde otro revienta con `RuntimeError: ... attached to a different
+    loop` — confirmado de verdad en esta sesión, no una suposición.
+    `NullPool` abre una conexión nueva en cada checkout (nunca reusa una
+    ya ligada a otro loop), que es exactamente lo que un motor usado desde
+    más de un event loop necesita. Costo aceptable: estos tests ya pagan
+    el costo de un cluster Postgres desechable completo por sesión."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    engine = create_async_engine(postgres_cluster.dsn_asyncpg, poolclass=NullPool)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
+
+
+async def seed_business_staff_service(
+    conn: "asyncpg.Connection",  # noqa: F821
+    *,
+    duration_minutes: int = 30,
+    cal_com_event_type_id: str | None = "42",
+) -> tuple["uuid.UUID", "uuid.UUID", "uuid.UUID"]:  # noqa: F821
+    """Helper de seed reusable por los tests de integración de
+    `application/` (booking/cancellation/reconciliation/reminder). Mismo
+    propósito que `test_db_invariants.py::_seed_business_staff_service`,
+    pero expuesto aquí (en vez de duplicado en cada módulo nuevo) porque
+    ahora son VARIOS módulos de test los que lo necesitan — una sola
+    fuente de verdad (REGLA #9), no duplicación silenciosa. El archivo
+    original se deja intacto (sigue pasando, no se tocó su lógica)."""
+    import uuid
+
+    business_id = await conn.fetchval(
+        "INSERT INTO business_profile (name) VALUES ($1) RETURNING id",
+        f"Test Biz {uuid.uuid4()}",
+    )
+    staff_id = await conn.fetchval(
+        "INSERT INTO staff (business_id, full_name) VALUES ($1, 'Staff de prueba') "
+        "RETURNING id",
+        business_id,
+    )
+    service_id = await conn.fetchval(
+        "INSERT INTO services (business_id, name, duration_minutes, cal_com_event_type_id) "
+        "VALUES ($1, 'Servicio de prueba', $2, $3) RETURNING id",
+        business_id,
+        duration_minutes,
+        cal_com_event_type_id,
+    )
+    return business_id, staff_id, service_id
+
+
+async def seed_customer(
+    conn: "asyncpg.Connection", business_id: "uuid.UUID"  # noqa: F821
+) -> "uuid.UUID":  # noqa: F821
+    import uuid
+
+    return await conn.fetchval(
+        "INSERT INTO customers (business_id, whatsapp_phone) VALUES ($1, $2) RETURNING id",
+        business_id,
+        f"+57300{uuid.uuid4().int % 10_000_000:07d}",
+    )

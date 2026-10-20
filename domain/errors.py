@@ -63,3 +63,18 @@ class ExternalProviderError(DomainError):
     def __init__(self, provider: str, message: str) -> None:
         self.provider = provider
         super().__init__(f"[{provider}] {message}")
+
+
+class CalComError(ExternalProviderError):
+    """Cal.com v2 falló: error de red/timeout, o la API respondió con un
+    status/cuerpo que `infrastructure/calcom/calcom_client.py` no pudo
+    traducir a un resultado exitoso. Se modela como subclase de
+    `ExternalProviderError` (no una excepción nueva sin relación) porque
+    `application/booking_use_case.py` ya sabe reaccionar a cualquier
+    `ExternalProviderError` (PASO 3: marcar `appointments.status='failed'` +
+    disparar la alerta RFC-011) sin necesitar un `except CalComError` extra
+    — un `except ExternalProviderError` de más arriba ya la captura."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        self.status_code = status_code
+        super().__init__("cal_com", message)
