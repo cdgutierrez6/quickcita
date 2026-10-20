@@ -79,6 +79,13 @@ async def update_service(
             name=payload.name,
             duration_minutes=payload.duration_minutes,
             price_cents=payload.price_cents,
+            # Distingue "price_cents no vino en el payload" (no toca el
+            # campo) de "vino explícitamente como null" (lo resetea a 0 —
+            # ver docstring de
+            # application/services_catalog_service.py::update_service para
+            # por qué 0 y no NULL real) — mismo patrón que
+            # cal_com_user_id_set en staff_router.py.
+            price_cents_set="price_cents" in payload.model_fields_set,
             is_active=payload.is_active,
         )
     except ServiceNotFoundError:

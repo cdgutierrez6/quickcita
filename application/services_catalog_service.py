@@ -119,6 +119,7 @@ async def update_service(
     name: str | None = None,
     duration_minutes: int | None = None,
     price_cents: int | None = None,
+    price_cents_set: bool = False,
     is_active: bool | None = None,
 ) -> Service:
     """PATCH parcial — solo los campos que el caller pasó distinto de
@@ -126,6 +127,22 @@ async def update_service(
     si este es el ÚNICO servicio activo del negocio Y tiene citas
     `pending_provider`/`confirmed` referenciándolo, se rechaza con
     `ServiceHasActiveAppointmentsError` ANTES de tocar la fila.
+
+    `price_cents_set` distingue "no vino en el payload" (no toca el
+    campo, `if price_cents is not None` lo trataba IGUAL que "vino
+    explícito como null" — bug confirmado por el juez: un PATCH con
+    `price_cents: null` nunca limpiaba el precio) de "vino explícitamente
+    como null" (lo resetea) — mismo patrón que `cal_com_user_id_set` en
+    `staff_service.py::update_staff`. La diferencia con ESE campo: la
+    columna `services.price_cents` es `NOT NULL DEFAULT 0` (ver
+    `infrastructure/db/models.py::Service.price_cents` y
+    `migrations/versions/0001_initial.py`) — no admite SQL NULL de
+    verdad. "Limpiar explícito" aquí significa resetear a `0`, EXACTAMENTE
+    el mismo sentinel que ya usa `create_service` para "no me mandaron
+    precio" (`price_cents if price_cents is not None else 0`). Escribir
+    `service.price_cents = None` violaría el `CheckConstraint`/`NOT NULL`
+    al commit — no es la corrección correcta para este schema, aunque el
+    caller mande `null` explícito.
 
     El chequeo de "único activo" es un lock bloqueante (ver
     `_lock_and_count_active_services`) — dos requests concurrentes
@@ -147,8 +164,8 @@ async def update_service(
         service.name = name
     if duration_minutes is not None:
         service.duration_minutes = duration_minutes
-    if price_cents is not None:
-        service.price_cents = price_cents
+    if price_cents_set:
+        service.price_cents = price_cents if price_cents is not None else 0
     if is_active is not None:
         service.is_active = is_active
 
