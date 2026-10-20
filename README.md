@@ -201,12 +201,21 @@ pytest -m "not integration" tests/  # solo unitarios, sin tocar Postgres
     `pip install "psycopg[binary]"` y cambiar el driver de
     `tests/integration/conftest.py` — el patrón de `initdb`/`pg_ctl` no
     cambia, solo el cliente SQL.
-  - Recomendación de todos modos (REGLA #8: lo repetible/verificable no
-    depende de la máquina de turno): que `tests/integration/` corra en CI
-    (GitHub Actions, Linux — sin el problema de Application Control de
-    Windows) en cada push, y tratar la corrida local como un extra, no como
-    la única fuente de verdad. Alternativa si hiciera falta reproducir el
-    bloqueo real de Application Control: WSL2 directo (sin Docker Desktop).
+  - **La suite SÍ corre en CI** (REGLA #8: lo repetible/verificable no
+    depende de la máquina de turno) — ver `.github/workflows/ci.yml`: un
+    `services: postgres:17` del propio runner de GitHub Actions (Linux, sin
+    el problema de Application Control de Windows de esta máquina), migrado
+    con `alembic upgrade head` y luego `pytest tests/ -v` completo (unitarios
+    + integración) en cada push/PR a `develop`/`master`. La corrida local con
+    `initdb`/`pg_ctl` sigue intacta para desarrollar en esta máquina sin
+    depender de red ni de GitHub — son dos caminos, no uno reemplazando al
+    otro: `tests/integration/conftest.py::postgres_cluster` detecta la env
+    var `QUICKCITA_TEST_DATABASE_URL` (solo la setea el workflow de CI) y, si
+    existe, se conecta directo a ese servicio en vez de levantar un cluster
+    propio; si no existe —el caso de cualquier desarrollador local—, el
+    comportamiento es el de siempre. Alternativa si hiciera falta reproducir
+    el bloqueo real de Application Control en esta máquina: WSL2 directo
+    (sin Docker Desktop).
   - Durante esta sesión se encontró y corrigió, además, un deadlock real de
     Windows (no relacionado con Application Control): `subprocess.run(...,
     capture_output=True)` sobre `pg_ctl start` se queda colgado para siempre,

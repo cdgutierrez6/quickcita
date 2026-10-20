@@ -9,6 +9,18 @@ patrón que la REGLA #9 del usuario exige para probar un invariante frágil de
 verdad (setup/teardown real, no mock), en vez de "verificarlo a mano una vez
 con un cluster desechable" como se hizo originalmente.
 
+Rama CI (GitHub Actions, ver `.github/workflows/ci.yml`): el runner ya trae
+un `services: postgres:` corriendo y ya migrado (`alembic upgrade head` es
+un paso previo del workflow, no de este fixture). Ahí NO tiene sentido
+levantar un segundo cluster con `initdb`/`pg_ctl` — ese paso existe solo
+porque esta máquina Windows no tiene un Postgres-servicio ya arriba. Por eso,
+si `QUICKCITA_TEST_DATABASE_URL` está seteada (la pone el workflow de CI, no
+el desarrollador), este fixture se limita a conectarse a esa URL: cero
+initdb/pg_ctl, cero gestión de ciclo de vida del servidor (la gestiona el
+runner). Si la variable NO está seteada —el caso de esta máquina y el de
+cualquier desarrollador local— el comportamiento es exactamente el de
+siempre: initdb + pg_ctl locales, sin ningún cambio de fondo.
+
 Driver de conexión usado en ESTE fixture/tests: `asyncpg` — el driver REAL de
 producción del proyecto (el mismo que usa `migrations/env.py` vía
 `DATABASE_URL`). La tarea que originó este archivo partía de la premisa de
@@ -37,6 +49,7 @@ import tempfile
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 import pytest_asyncio
@@ -120,8 +133,38 @@ class DisposablePostgres:
     dsn_asyncpg_native: str  # para asyncpg.connect() directo (sin SQLAlchemy)
 
 
+def _asyncpg_native_dsn(sqlalchemy_asyncpg_dsn: str) -> str:
+    """`postgresql+asyncpg://...` (lo que esperan SQLAlchemy/alembic) ->
+    `postgresql://...` (el único esquema que acepta `asyncpg.connect()`
+    directo — asyncpg no reconoce el sufijo `+asyncpg` de SQLAlchemy, que es
+    una convención de SQLAlchemy, no de libpq)."""
+    prefix = "postgresql+asyncpg://"
+    if sqlalchemy_asyncpg_dsn.startswith(prefix):
+        return "postgresql://" + sqlalchemy_asyncpg_dsn[len(prefix) :]
+    return sqlalchemy_asyncpg_dsn
+
+
+def _url_port(url: str, default: int = 5432) -> int:
+    """Puerto de un DSN `postgresql(+asyncpg)://...`; usa `default` si el
+    DSN no lo trae explícito (el de CI siempre lo trae — ver ci.yml)."""
+    parsed_port = urlsplit(url).port
+    return parsed_port if parsed_port is not None else default
+
+
 @pytest.fixture(scope="session")
 def postgres_cluster() -> Iterator[DisposablePostgres]:
+    ci_database_url = os.environ.get("QUICKCITA_TEST_DATABASE_URL")
+    if ci_database_url:
+        # Rama CI — ver docstring del módulo. Sin initdb/pg_ctl: el servicio
+        # de Postgres y su migración ya están arriba antes de que pytest
+        # corra (pasos previos de `.github/workflows/ci.yml`).
+        yield DisposablePostgres(
+            port=_url_port(ci_database_url),
+            dsn_asyncpg=ci_database_url,
+            dsn_asyncpg_native=_asyncpg_native_dsn(ci_database_url),
+        )
+        return
+
     initdb = _locate_pg_tool("initdb")
     pg_ctl = _locate_pg_tool("pg_ctl")
     createdb = _locate_pg_tool("createdb")
