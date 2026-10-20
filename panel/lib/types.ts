@@ -70,6 +70,15 @@ export interface MeResponse {
   owner_contact_email: string | null;
 }
 
+export interface PasswordResetRequestRequest {
+  email: string;
+}
+
+export interface PasswordResetConfirmRequest {
+  token: string;
+  new_password: string;
+}
+
 export interface ReminderSettingsResponse {
   reminders_24h_enabled: boolean;
   reminders_2h_enabled: boolean;

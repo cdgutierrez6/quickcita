@@ -21,6 +21,10 @@ const KNOWN_MESSAGES: Record<string, string> = {
   invalid_status: "El filtro de estado no es válido.",
   service_has_active_appointments:
     "No se puede desactivar: este servicio todavía tiene citas pendientes o confirmadas.",
+  staff_has_active_appointments:
+    "No se puede desactivar: este profesional todavía tiene citas pendientes o confirmadas.",
+  invalid_reset_token:
+    "Este enlace de recuperación no es válido o ya expiró. Solicita uno nuevo.",
 };
 
 export function messageForApiError(error: ApiError): string {
