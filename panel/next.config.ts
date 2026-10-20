@@ -52,14 +52,29 @@ function resolveBackendUrl(): string {
  * requeriría `middleware.ts` + `generateNonce`, fuera del alcance de esta
  * tarea de hardening ya acotada a 4 items.
  *
+ * `'unsafe-eval'` SOLO en desarrollo (`isDev`, ver abajo) — hallazgo real
+ * del smoke E2E (`scripts/run_e2e.py`), no una suposición: el runtime de
+ * React Refresh/HMR de `next dev` (webpack eval devtool) literalmente
+ * ejecuta `eval(...)` para aplicar cada actualización de módulo, y sin
+ * `'unsafe-eval'` el navegador lo bloquea con
+ * `EvalError: Evaluating a string as JavaScript violates the... CSP` —
+ * React nunca llega a hidratar, y el `<form>` de login cae al submit
+ * nativo del navegador (GET con el password en la URL, confirmado en
+ * consola real durante esta sesión). `next build`/`next start`
+ * (producción) NO usan eval para ejecutar el bundle, así que
+ * `'unsafe-eval'` se omite ahí — producción queda con el CSP estricto
+ * original.
+ *
  * `connect-src 'self'`: el navegador solo habla con el propio origen del
  * panel (ver `apiFetch` en `lib/client-api.ts` — rutas relativas, nunca al
  * backend directo); el rewrite de abajo hace de proxy server-side, así que
  * el navegador nunca necesita permiso para conectar a otro host.
  */
+const isDev = process.env.NODE_ENV === "development";
+
 const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline'",
+  `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`,
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data:",
   "font-src 'self' data:",
