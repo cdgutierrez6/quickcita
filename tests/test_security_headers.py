@@ -65,3 +65,52 @@ def test_hsts_is_absent_when_include_hsts_is_false() -> None:
         response = client.get("/ping")
 
     assert "strict-transport-security" not in response.headers
+
+
+def _build_app_with_an_unhandled_exception() -> FastAPI:
+    app = FastAPI()
+
+    @app.get("/boom")
+    def boom() -> None:
+        raise RuntimeError("fallo no manejado, a propósito, para este test")
+
+    return app
+
+
+def test_headers_are_absent_on_a_real_500_with_the_old_add_middleware_pattern() -> None:
+    """Regresión del hallazgo del security-auditor (hardening, MEDIO):
+    `app.add_middleware(...)` registra el middleware COMO una capa de
+    Starlette, pero `ServerErrorMiddleware` — el que Starlette agrega
+    automáticamente para convertir cualquier excepción no manejada en un
+    500 — se monta POR FUERA de TODAS las capas de `add_middleware`. Un
+    500 real nunca pasa por `SecurityHeadersMiddleware` con este patrón,
+    aunque sí lo haga cualquier respuesta normal (200/4xx) — verificado
+    empíricamente aquí, no una suposición. Este test fija el patrón VIEJO
+    a propósito (NO es el que usa `app.main.app` en producción, ver el
+    siguiente test) para dejar constancia del bug que motivó el fix."""
+    app = _build_app_with_an_unhandled_exception()
+    app.add_middleware(SecurityHeadersMiddleware, include_hsts=False)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get("/boom")
+
+    assert response.status_code == 500
+    assert "x-content-type-options" not in response.headers
+
+
+def test_headers_appear_on_a_real_500_when_middleware_wraps_the_app_from_outside() -> None:
+    """El patrón correcto (el que usa `app/main.py` desde este fix, ver
+    ese módulo): la app se envuelve POR FUERA, así que
+    `SecurityHeadersMiddleware` queda FUERA de `ServerErrorMiddleware` —
+    un 500 real, sin importar qué excepción lo causó, sí pasa por este
+    middleware antes de llegar al cliente."""
+    inner_app = _build_app_with_an_unhandled_exception()
+    wrapped_app = SecurityHeadersMiddleware(inner_app, include_hsts=False)
+
+    with TestClient(wrapped_app, raise_server_exceptions=False) as client:
+        response = client.get("/boom")
+
+    assert response.status_code == 500
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "strict-origin-when-cross-origin"
