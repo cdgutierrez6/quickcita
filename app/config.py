@@ -23,6 +23,7 @@ from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _MASTER_KEY_SIZE_BYTES = 32
+_INTERNAL_API_KEY_MIN_LENGTH = 32
 
 
 class Settings(BaseSettings):
@@ -93,6 +94,26 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"QUICKCITA_MASTER_KEY debe decodificar a "
                 f"{_MASTER_KEY_SIZE_BYTES} bytes; se obtuvieron {len(decoded)}."
+            )
+        return value
+
+    @field_validator("quickcita_internal_api_key")
+    @classmethod
+    def _validate_internal_api_key_strength(cls, value: str | None) -> str | None:
+        """Mismo patrón fail-fast que `quickcita_master_key` (RFC-010): esta
+        key protege la creación de `business_profile` + su admin owner
+        (`interfaces/http/internal/onboarding_router.py`), así que una key
+        débil es tan grave como una master key débil — no tiene sentido
+        exigir 32 bytes allá y aceptar cualquier string corto aquí. A
+        diferencia de `quickcita_master_key` (obligatoria), esta es
+        opcional: `None` sigue siendo válido (ver docstring del campo), solo
+        se valida la FORTALEZA cuando SÍ se configura un valor."""
+        if value is None:
+            return value
+        if len(value) < _INTERNAL_API_KEY_MIN_LENGTH:
+            raise ValueError(
+                f"QUICKCITA_INTERNAL_API_KEY debe tener al menos "
+                f"{_INTERNAL_API_KEY_MIN_LENGTH} caracteres; se obtuvieron {len(value)}."
             )
         return value
 

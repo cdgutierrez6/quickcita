@@ -15,6 +15,7 @@ claim es el único que llega a insertar.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -143,7 +144,11 @@ class BookingUseCase:
             )
         except ExternalProviderError as exc:
             await self._close_as_failed(appointment_id, idempotency_key)
-            send_alert_email(
+            # `send_alert_email` es síncrona (smtplib, hasta 10s de timeout) —
+            # correrla directo bloquearía el event loop completo (API+cron+
+            # worker comparten proceso). `asyncio.to_thread` la saca del loop.
+            await asyncio.to_thread(
+                send_alert_email,
                 subject="Falló la creación de una cita en Cal.com",
                 body=(
                     f"appointment_id={appointment_id} business_id={business_id} "
@@ -269,12 +274,32 @@ class BookingUseCase:
 
         async with self._session_factory() as reminder_session:
             appt = await reminder_session.get(Appointment, appointment_id)
-            if appt is not None:
+            if appt is None:
+                return
+            try:
                 await create_reminders_for_appointment(
                     reminder_session,
                     appointment_id=appointment_id,
                     business_id=appt.business_id,
                     starts_at=appt.starts_at,
+                )
+            except Exception as exc:  # noqa: BLE001 — ver comentario abajo.
+                # El booking YA es un hecho consumado en este punto (PASO 3 de
+                # arriba cerró y comiteó su propia transacción): un fallo al
+                # crear los recordatorios es una conveniencia operativa rota,
+                # NUNCA debe propagarse como si el booking hubiera fallado.
+                # Se loguea + alerta (RFC-011) y se sigue de largo, sin relanzar.
+                logger.error(
+                    "create_reminders_failed_after_confirmed",
+                    extra={"appointment_id": str(appointment_id), "error": str(exc)},
+                )
+                await asyncio.to_thread(
+                    send_alert_email,
+                    subject="Falló la creación de recordatorios tras confirmar una cita",
+                    body=(
+                        f"appointment_id={appointment_id} business_id={appt.business_id} "
+                        f"error={exc}"
+                    ),
                 )
 
     async def _close_as_failed(self, appointment_id: UUID, idempotency_key: str) -> None:

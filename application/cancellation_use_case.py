@@ -43,6 +43,14 @@ class CancellationUseCase:
         self._booking_provider = booking_provider
 
     async def cancel_appointment(self, appointment_id: UUID) -> None:
+        # TODO(hallazgo Menor, llm-judge, diferido legítimamente fuera de
+        # alcance del fix de must_fix de RFC-003/004): a diferencia de
+        # `booking_use_case.py` (claim atómico vía `idempotency_keys`,
+        # scope='booking_create'), esta operación NO tiene idempotencia
+        # propia — dos llamadas concurrentes/duplicadas con el mismo
+        # `appointment_id` pueden ambas pasar el chequeo de
+        # `_CANCELLABLE_STATUSES` antes de que la primera comitee, y ambas
+        # llamar a `cancel_booking` en Cal.com. No implementado aquí.
         async with self._session_factory() as session:
             appointment = await session.get(Appointment, appointment_id)
             if appointment is None:

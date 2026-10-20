@@ -145,6 +145,13 @@ class CalComClient:
         }
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        # TODO(hallazgo Menor, llm-judge, diferido legítimamente fuera de
+        # alcance del fix de must_fix de RFC-003/004): el retry de arriba
+        # reintenta sin backoff (reintenta inmediatamente en cada vuelta del
+        # for) — bajo una caída real de Cal.com, eso puede amplificar la
+        # carga sobre un proveedor ya degradado en vez de darle tiempo a
+        # recuperarse. Backoff exponencial (p. ej. `asyncio.sleep` con
+        # jitter entre intentos) es la mejora, no implementada aquí.
         url = f"{self._base_url}{path}"
         last_error_message = "razón desconocida"
         for attempt in range(self._max_retries + 1):

@@ -76,3 +76,34 @@ def test_meta_app_secret_and_twilio_token_default_to_none() -> None:
     )
     assert settings.quickcita_meta_app_secret is None
     assert settings.quickcita_twilio_auth_token is None
+
+
+def test_internal_api_key_defaults_to_none() -> None:
+    """Opcional a nivel de Settings (RFC-010): el router de onboarding
+    simplemente no se monta si no hay key — ver `app/main.py`."""
+    settings = Settings(
+        database_url=_VALID_DATABASE_URL,
+        quickcita_master_key=base64.b64encode(os.urandom(32)).decode(),
+    )
+    assert settings.quickcita_internal_api_key is None
+
+
+def test_internal_api_key_long_enough_is_accepted() -> None:
+    settings = Settings(
+        database_url=_VALID_DATABASE_URL,
+        quickcita_master_key=base64.b64encode(os.urandom(32)).decode(),
+        quickcita_internal_api_key="a" * 32,
+    )
+    assert settings.quickcita_internal_api_key == "a" * 32
+
+
+def test_internal_api_key_too_short_fails_fast() -> None:
+    """Mismo patrón fail-fast que `quickcita_master_key`: una key que
+    protege la creación de business_profile + admin owner (RFC-010) no
+    puede ser un string corto cualquiera."""
+    with pytest.raises(ValidationError):
+        Settings(
+            database_url=_VALID_DATABASE_URL,
+            quickcita_master_key=base64.b64encode(os.urandom(32)).decode(),
+            quickcita_internal_api_key="demasiado-corta",  # 16 chars < 32
+        )

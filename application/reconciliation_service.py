@@ -15,6 +15,7 @@ a crear esto?" sin depender de que el propio proceso recuerde el resultado.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -81,12 +82,30 @@ async def _confirm_from_provider_result(
             .values(response=serialize_booking_outcome(outcome))
         )
     await session.commit()
-    await create_reminders_for_appointment(
-        session,
-        appointment_id=appointment.id,
-        business_id=appointment.business_id,
-        starts_at=appointment.starts_at,
-    )
+    try:
+        await create_reminders_for_appointment(
+            session,
+            appointment_id=appointment.id,
+            business_id=appointment.business_id,
+            starts_at=appointment.starts_at,
+        )
+    except Exception as exc:  # noqa: BLE001 — ver comentario abajo.
+        # La cita YA quedó `confirmed` arriba (commit ya corrió): un fallo al
+        # crear los recordatorios es una conveniencia operativa rota, NUNCA
+        # debe hacer que la reconciliación reporte esta cita como no resuelta.
+        # Se loguea + alerta (RFC-011) y se sigue de largo, sin relanzar.
+        logger.error(
+            "create_reminders_failed_after_confirmed",
+            extra={"appointment_id": str(appointment.id), "error": str(exc)},
+        )
+        await asyncio.to_thread(
+            send_alert_email,
+            subject="Falló la creación de recordatorios tras reconciliar una cita",
+            body=(
+                f"appointment_id={appointment.id} business_id={appointment.business_id} "
+                f"error={exc}"
+            ),
+        )
 
 
 async def _mark_failed(session: AsyncSession, appointment: Appointment) -> None:
@@ -102,7 +121,10 @@ async def _mark_failed(session: AsyncSession, appointment: Appointment) -> None:
             )
         )
     await session.commit()
-    send_alert_email(
+    # `send_alert_email` es síncrona (smtplib, hasta 10s) — correrla directo
+    # bloquearía el event loop completo (API+cron+worker comparten proceso).
+    await asyncio.to_thread(
+        send_alert_email,
         subject="Reconciliación: cita quedó failed (Cal.com nunca la tiene)",
         body=(
             f"appointment_id={appointment.id} business_id={appointment.business_id} "

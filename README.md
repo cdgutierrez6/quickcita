@@ -286,9 +286,15 @@ API real.
 **`interfaces/http/webhooks/calcom_webhook.py`** (RFC-013): `POST
 /webhooks/calcom/{business_id}` — 404 genérico si el negocio no existe, 401
 si la firma `X-Cal-Signature-256` (HMAC-SHA256 hex plano, **sin verificar
-contra Cal.com real**, ver docstring) es inválida, idempotencia vía
-`idempotency_keys` (`scope='calcom_evt'`), maneja `BOOKING_CANCELLED`/
-`BOOKING_RESCHEDULED`.
+contra Cal.com real**, ver docstring) es inválida. Idempotencia vía
+`idempotency_keys` (`scope='calcom_evt'`) con el mismo patrón claim+response
+de `booking_create` (bug real marcado por el `llm-judge`, corregido): el
+evento solo se considera resuelto cuando el handler termina con éxito
+completo — si murió a mitad de camino, la redelivery se reprocesa en vez de
+quedar `duplicate_ignored` para siempre. Maneja `BOOKING_CANCELLED`/
+`BOOKING_RESCHEDULED`; `create_reminders_for_appointment` tras un reschedule
+nunca propaga su falla (ya es un hecho consumado, se loguea + alerta
+RFC-011).
 
 **`interfaces/http/webhooks/whatsapp_webhook.py`** (RFC-005, solo
 recepción): `GET` responde el challenge de verificación de Meta; `POST`

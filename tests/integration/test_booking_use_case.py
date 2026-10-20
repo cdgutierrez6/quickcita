@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import asyncpg
 import pytest
@@ -71,6 +72,50 @@ async def test_happy_path_confirms_appointment_and_creates_reminders(
         # starts_at está muy en el futuro respecto a "ahora real" -> ambos
         # recordatorios (h24, h2) se crean.
         assert len(reminders) == 2
+
+
+async def test_reminder_creation_failure_does_not_fail_the_booking(
+    db_conn: asyncpg.Connection, session_factory: async_sessionmaker
+) -> None:
+    """Fix must_fix #1: si `create_reminders_for_appointment` lanza DESPUÉS
+    de que PASO 3 ya comiteó `appointments.status='confirmed'`, el booking
+    es un hecho consumado — `create_appointment` debe reportar éxito igual,
+    nunca propagar la excepción del recordatorio como si el booking hubiera
+    fallado. También se alerta (RFC-011) en vez de solo tragarse el error."""
+    business_id, staff_id, service_id = await seed_business_staff_service(db_conn)
+    customer_id = await seed_customer(db_conn, business_id)
+    slot = TimeSlot(staff_id=staff_id, starts_at=_NOW, ends_at=_NOW + timedelta(minutes=30))
+
+    provider = FakeBookingProvider()
+    use_case = BookingUseCase(session_factory, provider)
+
+    with (
+        patch(
+            "application.booking_use_case.create_reminders_for_appointment",
+            side_effect=RuntimeError("fallo simulado creando recordatorios"),
+        ),
+        patch("application.booking_use_case.send_alert_email") as mock_alert,
+    ):
+        outcome = await use_case.create_appointment(
+            idempotency_key=f"booking-{uuid.uuid4()}",
+            business_id=business_id,
+            staff_id=staff_id,
+            customer_id=customer_id,
+            service_id=service_id,
+            customer_name="Juanita Pérez",
+            customer_phone="+573001234567",
+            slot=slot,
+        )
+
+    # El booking reporta éxito (no se relanza la excepción del recordatorio).
+    assert outcome.status == "confirmed"
+    mock_alert.assert_called_once()
+    assert "recordatorios" in mock_alert.call_args.kwargs["subject"].lower()
+
+    async with session_factory() as session:
+        appointment = await session.get(Appointment, outcome.appointment_id)
+        assert appointment is not None
+        assert appointment.status == "confirmed"
 
 
 async def test_retry_with_same_idempotency_key_returns_cached_response(
