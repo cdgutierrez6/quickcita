@@ -1,0 +1,139 @@
+"""RFC-009: lógica de negocio del catálogo de `services` para el panel admin.
+
+Separado de un CRUD trivial porque `update_service`/`delete_service`
+orquestan una regla real: no se puede desactivar el ÚNICO servicio activo
+de un negocio si todavía tiene citas `pending_provider`/`confirmed` que lo
+referencian (ver `domain/errors.py::ServiceHasActiveAppointmentsError`).
+
+`business_id` llega SIEMPRE ya resuelto desde la sesión
+(`interfaces/http/admin/dependencies.py::require_session`) — ninguna
+función de este módulo lo acepta desde un cliente sin pasar por ahí antes.
+Ownership real (RFC-009, ya decidido): un `service_id` que existe pero no
+es de este `business_id` se trata EXACTAMENTE igual que uno que no existe
+— mismo `ServiceNotFoundError` en ambos casos, nunca se distingue la razón.
+"""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from domain.errors import ServiceHasActiveAppointmentsError, ServiceNotFoundError
+from infrastructure.db.models import Appointment, Service
+
+_APPOINTMENT_ACTIVE_STATUSES = ("pending_provider", "confirmed")
+
+
+async def list_services(
+    session: AsyncSession, business_id: UUID, *, include_inactive: bool
+) -> list[Service]:
+    stmt = select(Service).where(Service.business_id == business_id)
+    if not include_inactive:
+        stmt = stmt.where(Service.is_active.is_(True))
+    result = await session.execute(stmt.order_by(Service.created_at))
+    return list(result.scalars().all())
+
+
+async def create_service(
+    session: AsyncSession,
+    business_id: UUID,
+    *,
+    name: str,
+    duration_minutes: int,
+    price_cents: int | None,
+) -> Service:
+    service = Service(
+        business_id=business_id,
+        name=name,
+        duration_minutes=duration_minutes,
+        price_cents=price_cents if price_cents is not None else 0,
+    )
+    session.add(service)
+    await session.commit()
+    return service
+
+
+async def get_owned_service(
+    session: AsyncSession, business_id: UUID, service_id: UUID
+) -> Service:
+    """Devuelve el `Service` solo si existe Y pertenece a `business_id`.
+    Lanza `ServiceNotFoundError` en cualquier otro caso (no existe, o es de
+    otro negocio) — el llamador (router) lo traduce a 404 sin distinguir."""
+    result = await session.execute(
+        select(Service).where(Service.id == service_id, Service.business_id == business_id)
+    )
+    service = result.scalar_one_or_none()
+    if service is None:
+        raise ServiceNotFoundError(f"service_id={service_id} no existe para este negocio")
+    return service
+
+
+async def _has_active_appointments(session: AsyncSession, service_id: UUID) -> bool:
+    result = await session.execute(
+        select(Appointment.id)
+        .where(
+            Appointment.service_id == service_id,
+            Appointment.status.in_(_APPOINTMENT_ACTIVE_STATUSES),
+        )
+        .limit(1)
+    )
+    return result.first() is not None
+
+
+async def _count_active_services(session: AsyncSession, business_id: UUID) -> int:
+    result = await session.execute(
+        select(func.count())
+        .select_from(Service)
+        .where(Service.business_id == business_id, Service.is_active.is_(True))
+    )
+    return result.scalar_one()
+
+
+async def update_service(
+    session: AsyncSession,
+    business_id: UUID,
+    service_id: UUID,
+    *,
+    name: str | None = None,
+    duration_minutes: int | None = None,
+    price_cents: int | None = None,
+    is_active: bool | None = None,
+) -> Service:
+    """PATCH parcial — solo los campos que el caller pasó distinto de
+    `None` se actualizan. `is_active: False` dispara la regla de negocio:
+    si este es el ÚNICO servicio activo del negocio Y tiene citas
+    `pending_provider`/`confirmed` referenciándolo, se rechaza con
+    `ServiceHasActiveAppointmentsError` ANTES de tocar la fila."""
+    service = await get_owned_service(session, business_id, service_id)
+
+    deactivating = is_active is False and service.is_active is True
+    if deactivating:
+        active_count = await _count_active_services(session, business_id)
+        if active_count <= 1 and await _has_active_appointments(session, service_id):
+            raise ServiceHasActiveAppointmentsError(
+                f"service_id={service_id} es el único servicio activo de "
+                f"business_id={business_id} y tiene citas pending_provider/"
+                "confirmed que lo referencian"
+            )
+
+    if name is not None:
+        service.name = name
+    if duration_minutes is not None:
+        service.duration_minutes = duration_minutes
+    if price_cents is not None:
+        service.price_cents = price_cents
+    if is_active is not None:
+        service.is_active = is_active
+
+    await session.commit()
+    return service
+
+
+async def soft_delete_service(session: AsyncSession, business_id: UUID, service_id: UUID) -> None:
+    """`DELETE /api/v1/services/{id}` — nunca borra la fila (REGLA #6.0):
+    es un `update_service(is_active=False)` con el mismo ownership check y
+    la misma regla de negocio del 409 (reusa `update_service`, una sola
+    fuente de verdad en vez de duplicar la validación)."""
+    await update_service(session, business_id, service_id, is_active=False)
