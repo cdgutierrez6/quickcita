@@ -490,7 +490,38 @@ async def test_staff_deactivation_races_appointment_cancellation_without_corrupt
     solo frente a otra llamada a `update_staff`) — sin importar cuál de
     las dos operaciones gane la carrera, el estado final nunca debe quedar
     corrupto: JAMÁS "staff inactivo CON una cita todavía
-    pending_provider/confirmed referenciándolo"."""
+    pending_provider/confirmed referenciándolo".
+
+    Rediseño (hallazgo del juez, CRÍTICO): la versión anterior lanzaba
+    `_deactivate()` y un `_cancel()` que comiteaba 'cancelled' de forma
+    INCONDICIONAL (sin chocar nunca, sin lock propio) vía `asyncio.gather`
+    y solo miraba el estado final — `is_corrupted` quedaba
+    ESTRUCTURALMENTE en `False` con o sin el `.with_for_update()` de
+    producción, porque `_cancel()` siempre terminaba dejando la cita en
+    'cancelled' tarde o temprano (QA lo confirmó quitando el
+    `.with_for_update()` y viendo el test seguir en verde 5/5 veces): la
+    segunda mitad del AND (`appointment.status in (...)`) casi nunca era
+    cierta, sin importar qué tan mal se comportara el lock.
+
+    Esta versión prueba el LOCK en sí, no un resultado derivado de un
+    timing no determinista: la fase 1 abre una transacción manual que
+    llama DIRECTO a las funciones de producción
+    `staff_service._lock_owned_staff` + `_lock_and_has_active_appointments`
+    (las mismas que usa `update_staff`, con su `.with_for_update()` real)
+    y la mantiene abierta SIN COMMIT, señalizando con un `asyncio.Event`
+    en cuanto el lock ya está tomado. Mientras sigue abierta, un escritor
+    EXTERNO (conexión `asyncpg` independiente, el mismo `UPDATE` que
+    haría `cancellation_use_case`) intenta tocar la MISMA fila con un
+    `lock_timeout` corto — si el lock de producción es real, Postgres
+    DEBE rechazarlo con `lock_not_available` (55P03); si alguien borra el
+    `.with_for_update()` de `_lock_and_has_active_appointments`, nada
+    bloquea al escritor externo y la aserción de abajo falla de inmediato.
+    La fase 2 ejercita el flujo real completo (`update_staff`) en las dos
+    secuencias posibles (cita todavía viva -> 409 sin tocar nada; cita ya
+    cancelada -> desactiva sin chocar) para cerrar también el invariante
+    de "no corrupción" de punta a punta."""
+    import asyncpg
+
     business_id, _admin_id, _email = await seed_business_with_admin(
         session_factory, password=_PASSWORD
     )
@@ -520,43 +551,94 @@ async def test_staff_deactivation_races_appointment_cancellation_without_corrupt
         starts_at=datetime.now(timezone.utc) + timedelta(days=1),
     )
 
-    async def _deactivate() -> str:
+    # --- Fase 1: probar que el lock de producción BLOQUEA de verdad ---
+    lock_acquired = asyncio.Event()
+    writer_done = asyncio.Event()
+    writer_outcome: dict[str, bool] = {}
+
+    async def _hold_the_production_lock() -> None:
+        """Llama DIRECTO a las funciones de producción (no una copia
+        reescrita) y mantiene la transacción abierta sin commit hasta que
+        el escritor externo termine su intento — así ese intento corre
+        MIENTRAS el lock sigue vivo, no después."""
         async with session_factory() as session:
-            try:
-                await staff_app.update_staff(session, business_id, staff.id, is_active=False)
-            except StaffHasActiveAppointmentsError:
-                return "conflict"
-            return "ok"
+            async with session.begin():
+                locked_staff = await staff_app._lock_owned_staff(session, business_id, staff.id)
+                has_active = await staff_app._lock_and_has_active_appointments(
+                    session, locked_staff.id
+                )
+                assert has_active is True, "setup bug: debería haber una cita viva"
+                lock_acquired.set()
+                await writer_done.wait()
+            # Salir de `session.begin()` hace COMMIT acá -> libera el lock.
 
-    async def _cancel() -> None:
-        # Sesión propia (no la `db_conn` compartida, que no es
-        # concurrency-safe para dos awaits simultáneos sobre la misma
-        # conexión) contra el mismo cluster desechable de la sesión de
-        # test — simula `cancellation_use_case` escribiendo `status`
-        # directamente, el escritor EXTERNO cuya carrera este test cubre.
-        async with session_factory() as session:
-            from infrastructure.db.models import Appointment
+    async def _concurrent_writer_with_short_lock_timeout() -> None:
+        """El escritor EXTERNO real (mismo `UPDATE` directo que
+        `cancellation_use_case` haría) — con `lock_timeout` corto para
+        PROBAR, no asumir, que choca contra el lock de arriba."""
+        await lock_acquired.wait()
+        try:
+            async with db_conn.transaction():
+                await db_conn.execute("SET LOCAL lock_timeout = '500ms'")
+                await db_conn.execute(
+                    "UPDATE appointments SET status = 'cancelled' WHERE id = $1",
+                    appointment_id,
+                )
+            writer_outcome["blocked"] = False
+        except asyncpg.exceptions.LockNotAvailableError:
+            writer_outcome["blocked"] = True
+        finally:
+            writer_done.set()
 
-            await session.execute(
-                Appointment.__table__.update()
-                .where(Appointment.id == appointment_id)
-                .values(status="cancelled")
-            )
-            await session.commit()
+    await asyncio.gather(
+        _hold_the_production_lock(), _concurrent_writer_with_short_lock_timeout()
+    )
 
-    deactivate_result, _ = await asyncio.gather(_deactivate(), _cancel())
+    assert writer_outcome.get("blocked") is True, (
+        "el UPDATE externo NO chocó contra el lock de producción — si alguien "
+        "quitó el `.with_for_update()` de "
+        "`staff_service._lock_and_has_active_appointments`, este es exactamente "
+        "el escenario que debía fallar."
+    )
 
+    # Con el lock ya liberado (A hizo commit arriba), la cita sigue
+    # 'confirmed' (el UPDATE externo nunca llegó a aplicarse) y el staff
+    # sigue activo (A solo LEYÓ).
     async with session_factory() as session:
-        staff_row = await session.get(Staff, staff.id)
         from infrastructure.db.models import Appointment
 
         appointment_row = await session.get(Appointment, appointment_id)
+        staff_row = await session.get(Staff, staff.id)
 
-    is_corrupted = (
-        staff_row.is_active is False
-        and appointment_row.status in ("pending_provider", "confirmed")
-    )
-    assert not is_corrupted, (
-        f"estado inconsistente: staff.is_active={staff_row.is_active} "
-        f"appointment.status={appointment_row.status} deactivate_result={deactivate_result}"
-    )
+    assert appointment_row.status == "confirmed"
+    assert staff_row.is_active is True
+
+    # --- Fase 2: las dos secuencias legítimas del flujo real completo ---
+    # 2a) con la cita todavía viva, `update_staff` real debe rechazar la
+    # desactivación — ni staff ni cita quedan corruptos.
+    async with session_factory() as session:
+        with pytest.raises(StaffHasActiveAppointmentsError):
+            await staff_app.update_staff(session, business_id, staff.id, is_active=False)
+
+    async with session_factory() as session:
+        staff_row = await session.get(Staff, staff.id)
+    assert staff_row.is_active is True
+
+    # 2b) si el escritor externo SÍ llega a cancelar (lock ya libre, sin
+    # carrera), `update_staff` ya puede desactivar sin chocar — la otra
+    # mitad legítima del mismo invariante.
+    async with session_factory() as session:
+        from infrastructure.db.models import Appointment
+
+        await session.execute(
+            Appointment.__table__.update()
+            .where(Appointment.id == appointment_id)
+            .values(status="cancelled")
+        )
+        await session.commit()
+
+    async with session_factory() as session:
+        updated_staff = await staff_app.update_staff(
+            session, business_id, staff.id, is_active=False
+        )
+    assert updated_staff.is_active is False
