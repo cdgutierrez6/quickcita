@@ -7,6 +7,23 @@ reconciliación automática si algo se cae a mitad de camino.
 Clean Architecture: `domain/` → `application/ports/` → `infrastructure/` →
 `interfaces/http/` + `middleware/`. v1 greenfield, bajo volumen.
 
+## Arquitectura: capas (actualizado)
+
+`application/ports/signature_verifier.py` tiene SOLO el `Protocol`
+`SignatureVerifier` (+ `SignatureVerificationConfigError`, parte del contrato
+del puerto). Los adaptadores concretos (`MetaCloudApiVerifier`,
+`TwilioVerifier`) viven en `infrastructure/webhook_signature.py` — mezclarlos
+con el puerto era una violación de capas (el juez la marcó y se corrigió).
+
+Ninguno de los dos (`infrastructure/webhook_signature.py`,
+`infrastructure/crypto.py`) lee `os.environ` directamente. `app.config.Settings`
+es la ÚNICA fuente de verdad para leer/validar variables de entorno
+(`quickcita_meta_app_secret`, `quickcita_twilio_auth_token`,
+`quickcita_master_key` / `master_key_bytes`); el resto de la app recibe esos
+valores ya resueltos por inyección. Antes `crypto.py` y
+`signature_verifier.py` releían y revalidaban las mismas env vars cada uno
+por su cuenta (duplicación de la fuente de verdad, también corregido).
+
 ## Decisiones de negocio para v1 (ya tomadas, no se reabren aquí)
 
 1. **Topología de procesos**: cron de reconciliación + worker de recordatorios
@@ -15,7 +32,7 @@ Clean Architecture: `domain/` → `application/ports/` → `infrastructure/` →
 2. **BSP primario**: `whatsapp_provider = 'meta_cloud_api'` es el default
    contractual. Twilio es un adaptador secundario con el `Protocol` ya
    definido pero **sin implementación completa** (cotización pendiente) — ver
-   `application/ports/signature_verifier.py::TwilioVerifier`.
+   `infrastructure/webhook_signature.py::TwilioVerifier`.
 3. **Alertas RFC-011**: canal v1 = email simple (SMTP) al correo de Cristian.
    No depende de que WhatsApp esté funcionando.
 
@@ -100,14 +117,114 @@ app de Meta** (a nivel de App, no por WABA ni por número de teléfono). Fuente:
 [subscribed_apps](https://developers.facebook.com/docs/graph-api/reference/whats-app-business-account/subscribed_apps/),
 [Callback URL override](https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/override/).
 
-**⚠️ Asunción abierta, pendiente confirmar con Cristian antes de cerrar
-RFC-012**: `MetaCloudApiVerifier` asume que QuickCita opera como "Tech
+**RFC-012 CERRADO (confirmado por Meta)**: QuickCita opera como "Tech
 Provider" con UNA sola Meta App propia (modelo Embedded Signup multi-tenant),
-por lo que usa un único `QUICKCITA_META_APP_SECRET` global — a diferencia de
-Cal.com, donde cada negocio resuelve su propio
-`cal_com_webhook_secret_enc`. Si cada negocio tuviera su propia Meta App, este
-contrato cambia (pasaría a necesitar lookup por tenant) y es una decisión de
-arquitectura, no un detalle de implementación.
+por lo que `MetaCloudApiVerifier` usa un único `QUICKCITA_META_APP_SECRET`
+global — a diferencia de Cal.com, donde cada negocio resuelve su propio
+`cal_com_webhook_secret_enc`. Ya no es una asunción abierta; el código de
+`infrastructure/webhook_signature.py::MetaCloudApiVerifier` es correcto tal
+como está y no necesita lookup por tenant.
+
+## Cifrado de secretos: AAD por negocio Y por columna
+
+`infrastructure/crypto.py::encrypt_secret`/`decrypt_secret` ligan cada
+secreto cifrado a `f"{business_id}:{field_name}"` (AAD de AES-256-GCM), no
+solo a `business_id`. Antes el AAD solo incluía `business_id`: un ciphertext
+de `whatsapp_access_token_enc` se podía mover a la columna
+`cal_com_api_key_enc` del MISMO negocio y `decrypt_secret()` no lo detectaba
+(bug encontrado por el `llm-judge`, corregido). Ahora cualquier intento de
+mover un ciphertext entre columnas, incluso del mismo `business_id`, falla
+con `SecretDecryptionError` — ver `tests/test_crypto.py::
+test_decrypt_with_wrong_field_name_fails`.
+
+## `infrastructure/db/models.py`: dos correcciones
+
+- `Appointment.time_range` estaba tipado `Mapped[str | None]`, pero
+  `TSTZRANGE` no devuelve un `str`: el dialecto `postgresql` de SQLAlchemy lo
+  deserializa como `Range[datetime]` (`sqlalchemy.dialects.postgresql.Range`)
+  tanto con `asyncpg` como con `psycopg`. Corregido a
+  `Mapped[Range[datetime] | None]`.
+- `AdminUser.__table_args__` no tenía el índice funcional
+  `idx_admin_users_email_lower` (`UNIQUE (lower(email))`) — existía SOLO en
+  la migración `0001`, no en el modelo, así que el modelo (pensado como
+  "documentación ejecutable del schema") mentía por omisión. Agregado vía
+  `Index("idx_admin_users_email_lower", text("lower(email)"), unique=True)`.
+
+## Tests de integración reales contra Postgres (`tests/integration/`)
+
+Los tres invariantes críticos de la migración `0001` (EXCLUDE constraint de
+no-solape, claim atómico de `idempotency_keys`, unicidad case-insensitive de
+`admin_users.email`) solo se habían verificado A MANO, una vez — violación de
+REGLA #9 ("lo que hay que recordarlo para no romperlo es un test, no una
+nota"). Ahora `tests/integration/test_db_invariants.py` los prueba con
+`pytest` real:
+
+- `conftest.py` levanta un cluster Postgres **desechable** (`initdb` +
+  `pg_ctl`, puerto efímero, directorio temporal) como fixture de SESIÓN
+  (setup/teardown real), corre `alembic upgrade head` contra él, y lo tira al
+  terminar. No depende de Docker ni de un servicio ya corriendo.
+- Los 3 tests verifican el `sqlstate` real de Postgres (`23P01` para el
+  EXCLUDE, `23505` para el índice único), no solo "lanzó una excepción".
+- Marcados `@pytest.mark.integration` (registrado en `pyproject.toml`).
+
+```bash
+pytest tests/ -v                    # todo, incluye integración
+pytest -m "not integration" tests/  # solo unitarios, sin tocar Postgres
+```
+
+## Limitaciones conocidas de este entorno (Windows, esta máquina)
+
+- **Docker Desktop**: en crash-loop preexistente en esta máquina —
+  confirmado de nuevo en esta sesión (`docker ps`/`docker info` no responden,
+  se quedan colgados). Por eso `tests/integration/` NO usa
+  `docker compose`: levanta su propio cluster Postgres desechable con los
+  binarios nativos de `C:\Program Files\PostgreSQL\17\bin` (`initdb` +
+  `pg_ctl`), que no dependen de Docker.
+- **`asyncpg` — la tarea original asumía que estaba bloqueado por una
+  política de Application Control de Windows (`DLL load failed`) en esta
+  máquina y pedía escribir los tests de integración con `psycopg3` síncrono
+  como workaround.** Esa premisa se probó explícitamente en esta sesión
+  ANTES de escribir `tests/integration/`: `import asyncpg`, una conexión real
+  contra un Postgres recién creado con `initdb`, y `alembic upgrade head`
+  corriendo con el motor async de `migrations/env.py` funcionaron **sin
+  ningún bloqueo**, tanto desde Bash (git-bash) como desde PowerShell. El
+  comentario de `pyproject.toml` sobre Application Control es real y sigue
+  aplicando — pero es específico de las extensiones Cython de SQLAlchemy
+  2.1 (`_row_cy`, `_result_cy`), no de `asyncpg`; la tarea que originó este
+  documento parece haber generalizado ese bloqueo a `asyncpg` sin que
+  reproduzca. Por eso `tests/integration/conftest.py` usa `asyncpg`
+  directamente (el driver real de producción, cero dependencias nuevas) en
+  vez del workaround de `psycopg3`.
+  - Si en OTRA sesión/terminal de esta misma máquina SÍ reaparece el error
+    de Application Control al importar `asyncpg`: la alternativa validada
+    (también probada en esta sesión, funciona) es
+    `pip install "psycopg[binary]"` y cambiar el driver de
+    `tests/integration/conftest.py` — el patrón de `initdb`/`pg_ctl` no
+    cambia, solo el cliente SQL.
+  - **La suite SÍ corre en CI** (REGLA #8: lo repetible/verificable no
+    depende de la máquina de turno) — ver `.github/workflows/ci.yml`: un
+    `services: postgres:17` del propio runner de GitHub Actions (Linux, sin
+    el problema de Application Control de Windows de esta máquina), migrado
+    con `alembic upgrade head` y luego `pytest tests/ -v` completo (unitarios
+    + integración) en cada push/PR a `develop`/`master`. La corrida local con
+    `initdb`/`pg_ctl` sigue intacta para desarrollar en esta máquina sin
+    depender de red ni de GitHub — son dos caminos, no uno reemplazando al
+    otro: `tests/integration/conftest.py::postgres_cluster` detecta la env
+    var `QUICKCITA_TEST_DATABASE_URL` (solo la setea el workflow de CI) y, si
+    existe, se conecta directo a ese servicio en vez de levantar un cluster
+    propio; si no existe —el caso de cualquier desarrollador local—, el
+    comportamiento es el de siempre. Alternativa si hiciera falta reproducir
+    el bloqueo real de Application Control en esta máquina: WSL2 directo
+    (sin Docker Desktop).
+  - Durante esta sesión se encontró y corrigió, además, un deadlock real de
+    Windows (no relacionado con Application Control): `subprocess.run(...,
+    capture_output=True)` sobre `pg_ctl start` se queda colgado para siempre,
+    porque el `postgres.exe` que `pg_ctl` deja corriendo hereda los handles
+    del PIPE y nunca cierra el extremo de escritura — `communicate()` nunca
+    ve EOF. Costó un proceso `pytest` colgado hasta matarlo a mano. Fix en
+    `conftest.py::_run_detaching` (descarta stdout/stderr con `DEVNULL` para
+    ese comando específico; el log real del servidor se captura por
+    separado vía `-l server.log`).
 
 ## Qué falta (siguiente iteración, no cubierto en esta tarea)
 

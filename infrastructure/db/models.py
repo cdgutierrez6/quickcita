@@ -19,6 +19,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     CheckConstraint,
+    Computed,
     ForeignKey,
     Index,
     Integer,
@@ -29,7 +30,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import BOOLEAN, JSONB, TIMESTAMP, TSTZRANGE, UUID
-from sqlalchemy.dialects.postgresql import ExcludeConstraint
+from sqlalchemy.dialects.postgresql import ExcludeConstraint, Range
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -99,9 +100,18 @@ class AdminUser(Base):
         CheckConstraint(
             "role IN ('owner','staff_admin')", name="admin_users_role_check"
         ),
-        # idx_admin_users_email_lower (lower(email)) se crea en la migración
-        # como índice funcional — no es representable como columna mapeada
-        # 1:1, se documenta aquí solo como comentario.
+        # Índice funcional único sobre lower(email) — igual al que crea la
+        # migración 0001 vía op.execute(). Se declara también aquí (no solo
+        # en la migración) para que el modelo sea la documentación ejecutable
+        # real del schema (ver docstring del módulo), aunque quien lo CREA en
+        # la base sigue siendo la migración (ver `tests/integration/
+        # test_db_invariants.py::TestAdminUserEmailCaseInsensitiveUniqueness`,
+        # que prueba el invariante resultante contra Postgres real).
+        Index(
+            "idx_admin_users_email_lower",
+            text("lower(email)"),
+            unique=True,
+        ),
     )
 
 
@@ -244,9 +254,30 @@ class Appointment(Base):
     starts_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     ends_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     # Columna generada (GENERATED ALWAYS AS ... STORED) — la escribe Postgres,
-    # nunca la aplicación. Se mapea solo para poder LEERLA; cualquier intento
-    # de escritura desde el ORM se ignora a nivel de Postgres de todos modos.
-    time_range: Mapped[str | None] = mapped_column(TSTZRANGE, nullable=True, insert_default=None)
+    # nunca la aplicación. `Computed(...)` (no `insert_default=None`) es lo
+    # que le dice a SQLAlchemy que esta columna es server-generated: con
+    # `insert_default=None` el ORM mandaba `time_range = NULL` EXPLÍCITO en
+    # el INSERT (confirmado contra Postgres real: revienta con
+    # `asyncpg.exceptions.GeneratedAlwaysError`, "cannot insert a
+    # non-DEFAULT value into column ... generated column" — Postgres
+    # rechaza cualquier valor explícito, incluido NULL, en una columna
+    # GENERATED ALWAYS). Con `Computed`, SQLAlchemy omite la columna del
+    # INSERT y la repuebla leyendo el valor real que Postgres calculó (ver
+    # test ORM real: tests/integration/test_db_invariants.py::
+    # TestAppointmentOrmInsert). La expresión pasada a `Computed` es
+    # documentación — Postgres ya la tiene fija en la columna desde la
+    # migración 0001 (DDL vía op.execute(), ver docstring del módulo); esto
+    # NO reemite DDL ni intenta recrear la columna.
+    # TSTZRANGE no devuelve un str: el dialecto postgresql de SQLAlchemy lo
+    # deserializa como `Range[datetime]` (sqlalchemy.dialects.postgresql.Range)
+    # tanto con psycopg como con asyncpg — tipearlo como `str | None` era
+    # incorrecto y rompía cualquier código que leyera esta columna esperando
+    # `.lower`/`.upper` en vez de operaciones de string.
+    time_range: Mapped[Range[datetime] | None] = mapped_column(
+        TSTZRANGE,
+        Computed("tstzrange(starts_at, ends_at, '[)')"),
+        nullable=True,
+    )
     status: Mapped[str] = mapped_column(
         Text, nullable=False, server_default=text("'pending_provider'")
     )
