@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from domain.errors import ServiceHasActiveAppointmentsError, ServiceNotFoundError
@@ -82,13 +82,33 @@ async def _has_active_appointments(session: AsyncSession, service_id: UUID) -> b
     return result.first() is not None
 
 
-async def _count_active_services(session: AsyncSession, business_id: UUID) -> int:
+async def _lock_and_count_active_services(session: AsyncSession, business_id: UUID) -> int:
+    """Bloqueante a propósito (`FOR UPDATE`, NO `skip_locked` — mismo
+    idioma que `reminder_service.py::due_reminders_query` y
+    `booking_use_case.py`, pero al revés: aquí se quiere SERIALIZAR dos
+    requests concurrentes, no que una se salte la fila que la otra ya
+    tomó).
+
+    Cierra un TOCTOU real: la versión anterior hacía
+    `SELECT count(*) ...` SIN lock y decidía sobre ese número. Dos
+    requests concurrentes desactivando servicios DISTINTOS del mismo
+    negocio podían leer ambas "hay 2 activos" al mismo tiempo (ninguna ve
+    todavía el cambio de la otra, el SELECT sin lock no se entera), pasar
+    el chequeo `active_count <= 1`, y terminar las dos con commit exitoso
+    — dejando el negocio con CERO servicios activos aunque alguno tuviera
+    citas `pending_provider`/`confirmed` vivas referenciándolo (exactamente
+    la invariante que `ServiceHasActiveAppointmentsError` existe para
+    proteger). Bloquear las filas activas del negocio ANTES de contarlas
+    serializa: la segunda transacción espera a que la primera haga
+    commit/rollback y entonces vuelve a leer el conteo YA actualizado
+    (ver test_concurrent_deactivation_is_serialized_by_a_row_lock en
+    tests/integration/test_admin_services.py)."""
     result = await session.execute(
-        select(func.count())
-        .select_from(Service)
+        select(Service)
         .where(Service.business_id == business_id, Service.is_active.is_(True))
+        .with_for_update()
     )
-    return result.scalar_one()
+    return len(result.scalars().all())
 
 
 async def update_service(
@@ -105,12 +125,17 @@ async def update_service(
     `None` se actualizan. `is_active: False` dispara la regla de negocio:
     si este es el ÚNICO servicio activo del negocio Y tiene citas
     `pending_provider`/`confirmed` referenciándolo, se rechaza con
-    `ServiceHasActiveAppointmentsError` ANTES de tocar la fila."""
+    `ServiceHasActiveAppointmentsError` ANTES de tocar la fila.
+
+    El chequeo de "único activo" es un lock bloqueante (ver
+    `_lock_and_count_active_services`) — dos requests concurrentes
+    desactivando servicios del mismo negocio se SERIALIZAN, no se
+    evalúan ambas contra el mismo conteo stale."""
     service = await get_owned_service(session, business_id, service_id)
 
     deactivating = is_active is False and service.is_active is True
     if deactivating:
-        active_count = await _count_active_services(session, business_id)
+        active_count = await _lock_and_count_active_services(session, business_id)
         if active_count <= 1 and await _has_active_appointments(session, service_id):
             raise ServiceHasActiveAppointmentsError(
                 f"service_id={service_id} es el único servicio activo de "

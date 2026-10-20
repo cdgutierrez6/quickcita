@@ -21,7 +21,9 @@ esto es puramente una limitación del transporte de test, no del código.
 from __future__ import annotations
 
 import hashlib
+import secrets
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -183,6 +185,41 @@ async def test_me_with_garbage_cookie_returns_401(session_factory: async_session
     with TestClient(app) as client:
         response = client.get(
             "/api/v1/auth/me", cookies={auth_service.SESSION_COOKIE_NAME: "token-inventado"}
+        )
+
+    assert response.status_code == 401
+
+
+async def test_me_with_expired_session_returns_401(
+    session_factory: async_sessionmaker,
+) -> None:
+    """Hallazgo del juez: la expiración real de sesión (`admin_sessions.
+    expires_at` ya vencido) nunca se probó insertando la fila directamente
+    — los tests existentes solo cubrían "sin cookie" y "cookie inventada"
+    (que nunca tiene fila en `admin_sessions`), no el camino real de
+    `resolve_business_id` donde SÍ existe la fila pero
+    `expires_at <= now()` (ver el `WHERE ... AND expires_at > now()` de
+    ese query). Inserta la fila YA vencida directamente (sin esperar 7
+    días de TTL real) y confirma que se trata igual que una sesión
+    inexistente: 401 genérico, nunca se distingue el caso."""
+    _business_id, admin_user_id, _email = await seed_business_with_admin(session_factory)
+    app = build_admin_app(session_factory)
+
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+    async with session_factory() as session:
+        session.add(
+            AdminSession(
+                admin_user_id=admin_user_id,
+                token_hash=token_hash,
+                expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+            )
+        )
+        await session.commit()
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/v1/auth/me", cookies={auth_service.SESSION_COOKIE_NAME: raw_token}
         )
 
     assert response.status_code == 401

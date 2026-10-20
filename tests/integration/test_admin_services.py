@@ -11,6 +11,7 @@ real. Cubre los invariantes frágiles del contrato de `services`:
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -19,7 +20,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from application import services_catalog_service as catalog
 from application.auth_service import SESSION_COOKIE_NAME
+from domain.errors import ServiceHasActiveAppointmentsError
 from infrastructure.db.models import Service
 from tests.integration.conftest import build_admin_app, seed_business_with_admin
 
@@ -306,3 +309,133 @@ async def test_no_409_when_appointments_are_already_cancelled(
         )
 
     assert response.status_code == 200
+
+
+async def test_409_on_delete_when_service_has_active_appointments(
+    session_factory: async_sessionmaker, db_conn: "asyncpg.Connection"  # noqa: F821
+) -> None:
+    """Hallazgo del juez: la rama 409 de `_has_active_appointments` solo
+    estaba probada vía `PATCH {"is_active": false}` — nunca vía
+    `DELETE /api/v1/services/{id}`, aunque ambos caminos comparten la
+    MISMA función (`soft_delete_service` llama a `update_service`, ver su
+    docstring). Un bug que rompiera esa función y solo se detectara desde
+    el lado PATCH habría dejado DELETE pasar un 204 indebido sin que
+    ningún test lo notara."""
+    business_id, _admin_id, email = await seed_business_with_admin(
+        session_factory, password=_PASSWORD
+    )
+    app = build_admin_app(session_factory)
+
+    with TestClient(app) as client:
+        cookies = await _login_cookies(client, email)
+        service = client.post(
+            "/api/v1/services",
+            json={"name": "Único servicio", "duration_minutes": 30},
+            cookies=cookies,
+        ).json()
+
+        staff_id = await db_conn.fetchval(
+            "INSERT INTO staff (business_id, full_name) VALUES ($1, 'Staff') RETURNING id",
+            business_id,
+        )
+        customer_id = await db_conn.fetchval(
+            "INSERT INTO customers (business_id, whatsapp_phone) VALUES ($1, $2) RETURNING id",
+            business_id,
+            f"+57300{uuid.uuid4().int % 10_000_000:07d}",
+        )
+        await _insert_appointment(
+            db_conn,
+            business_id=business_id,
+            staff_id=staff_id,
+            customer_id=customer_id,
+            service_id=uuid.UUID(service["id"]),
+            status="pending_provider",
+            starts_at=datetime.now(timezone.utc) + timedelta(days=1),
+        )
+
+        conflict = client.delete(f"/api/v1/services/{service['id']}", cookies=cookies)
+
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"] == "service_has_active_appointments"
+
+    async with session_factory() as session:
+        row = await session.get(Service, uuid.UUID(service["id"]))
+        # El 409 se lanza ANTES de tocar la fila -> sigue activa.
+        assert row.is_active is True
+
+
+async def test_concurrent_deactivation_is_serialized_by_a_row_lock(
+    session_factory: async_sessionmaker, db_conn: "asyncpg.Connection"  # noqa: F821
+) -> None:
+    """Hallazgo del juez (Mayor, TOCTOU real): sin lock, dos requests
+    concurrentes desactivando servicios DISTINTOS del MISMO negocio (los
+    dos activos, los dos con una cita `confirmed` viva) podían leer ambas
+    "hay 2 servicios activos" al mismo tiempo, pasar el chequeo
+    `active_count <= 1`, y terminar las dos con commit exitoso — dejando
+    el negocio con CERO servicios activos aunque ambos tuvieran citas
+    vivas referenciándolos. Con `_lock_and_count_active_services`
+    (`FOR UPDATE` bloqueante, ver ese docstring) la segunda transacción
+    debe esperar a que la primera termine y releer el conteo YA
+    actualizado -> al menos una de las dos DEBE recibir el 409, sin
+    importar cuál gane la carrera."""
+    business_id, _admin_id, _email = await seed_business_with_admin(
+        session_factory, password=_PASSWORD
+    )
+
+    async with session_factory() as setup_session:
+        service_a = await catalog.create_service(
+            setup_session,
+            business_id,
+            name="Servicio A",
+            duration_minutes=30,
+            price_cents=None,
+        )
+        service_b = await catalog.create_service(
+            setup_session,
+            business_id,
+            name="Servicio B",
+            duration_minutes=30,
+            price_cents=None,
+        )
+
+    staff_id = await db_conn.fetchval(
+        "INSERT INTO staff (business_id, full_name) VALUES ($1, 'Staff') RETURNING id",
+        business_id,
+    )
+    customer_id = await db_conn.fetchval(
+        "INSERT INTO customers (business_id, whatsapp_phone) VALUES ($1, $2) RETURNING id",
+        business_id,
+        f"+57300{uuid.uuid4().int % 10_000_000:07d}",
+    )
+    # Horarios distintos para el MISMO staff: si coincidieran, el EXCLUDE
+    # constraint de `appointments` (staff_id + time_range solapado, ver
+    # infrastructure/db/models.py::Appointment) chocaría entre las dos
+    # citas de setup -- eso sería un error de la fixture, no del código
+    # bajo prueba.
+    base_start = datetime.now(timezone.utc) + timedelta(days=1)
+    for offset_hours, service_id in enumerate((service_a.id, service_b.id)):
+        await _insert_appointment(
+            db_conn,
+            business_id=business_id,
+            staff_id=staff_id,
+            customer_id=customer_id,
+            service_id=service_id,
+            status="confirmed",
+            starts_at=base_start + timedelta(hours=offset_hours),
+        )
+
+    async def _deactivate(service_id: uuid.UUID) -> str:
+        async with session_factory() as session:
+            try:
+                await catalog.update_service(session, business_id, service_id, is_active=False)
+            except ServiceHasActiveAppointmentsError:
+                return "conflict"
+            return "ok"
+
+    results = await asyncio.gather(_deactivate(service_a.id), _deactivate(service_b.id))
+
+    assert "conflict" in results, (
+        "al menos una de las dos desactivaciones concurrentes debe chocar con el "
+        "409 -- si ambas devuelven 'ok' el negocio quedó sin NINGÚN servicio activo "
+        "con citas vivas (exactamente el TOCTOU que este test cierra)."
+    )

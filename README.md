@@ -403,12 +403,69 @@ aplicación del flag es trabajo futuro, fuera del alcance de esta tarea.
 - **CSRF**: `SameSite=Lax` cubre la mayoría de los casos para v1, pero
   exige que panel y API compartan origen (reverse proxy). Sin token CSRF
   explícito todavía — decisión de alcance ya tomada para v1, no un olvido.
-- **Rate limiting de login**: en memoria, por proceso — ver el docstring
-  de `LoginRateLimiter`. Se degrada si el servicio corre en más de una
-  instancia.
+- **Rate limiting de login — DOS gaps reales, uno no reemplaza al otro**:
+  - En memoria, por proceso (ver docstring de `LoginRateLimiter`): se
+    degrada si el servicio corre en más de una instancia (cada instancia
+    tiene su propio contador, el límite efectivo se multiplica).
+  - **Bypass por rotación de IP** (hallazgo del juez): la clave es
+    `f"{ip}:{email}"` — un atacante con varias IPs (pool de
+    proxies/VPN, o IPv6 fácil de rotar) nunca acumula intentos fallidos en
+    la misma clave, así que el límite nunca se alcanza para ese email.
+    Mitigación real (fuera de alcance, decisión de producto para v2):
+    limitar también por `email` solo, y/o CAPTCHA tras N intentos. v1
+    acepta este riesgo explícitamente — ver docstring de
+    `LoginRateLimiter`.
+- **IP del cliente detrás de Traefik** (hallazgo del juez): `_client_ip`
+  usa `request.client.host`, que detrás de un reverse proxy (Traefik en
+  el VPS, arquitectura ya decidida del portafolio de micro-apps) siempre
+  es la IP del proxy, no la del cliente real — alimenta directamente la
+  clave del rate limiter de arriba. Se agregó `ProxyHeadersMiddleware`
+  (`app/main.py`) con `trusted_hosts` configurable vía
+  `QUICKCITA_TRUSTED_PROXY_HOSTS` (`app/config.py`), **default seguro:
+  vacío == no confiar en nada**. **En PRODUCCIÓN esto DEBE configurarse**
+  con la IP real del contenedor/red de Traefik — sin eso, el middleware
+  queda como no-op y el rate limiter sigue viendo la IP del proxy para
+  TODOS los clientes (mismo efecto práctico que el gap de rotación de IP
+  de arriba, por una causa distinta).
+- **`admin_users.role`**: el CHECK constraint permite `'owner'` y
+  `'staff_admin'`, pero HOY ningún código crea `staff_admin` —
+  `onboarding_router.py` solo crea `'owner'`. Deliberadamente diferido
+  (YAGNI, ver docstring de `AdminUser` en `infrastructure/db/models.py`),
+  no un hueco de RBAC activo: no hay ninguna fila `staff_admin` que un
+  RBAC necesite proteger todavía.
 - **`reminders_24h_enabled`/`reminders_2h_enabled` son solo preferencia,
   todavía no aplicación** — ver nota en `reminders_router.py`.
 - Mismo gap de siempre: revisión en paralelo de
   `tech-lead-senior`/`senior-security-auditor`/`senior-qa-engineer` →
   `llm-judge` no se corrió en esta tarea (fue específicamente
   `backend-senior`).
+
+### Fix post-juez sobre RFC-009 (esta tarea)
+
+- **TOCTOU real en `services_catalog_service.py`** (Mayor): el chequeo de
+  "no desactivar el único servicio activo con citas vivas" era
+  check-then-act sin lock — dos requests concurrentes desactivando
+  servicios distintos del mismo negocio podían pasar ambas el chequeo y
+  dejar el negocio sin ningún servicio activo. `update_service`/
+  `soft_delete_service` ahora bloquean (`FOR UPDATE`, NO `skip_locked` —
+  aquí se quiere serializar, no descartar) las filas `services` activas
+  del negocio ANTES de contarlas (ver
+  `_lock_and_count_active_services`). Cubierto por
+  `test_concurrent_deactivation_is_serialized_by_a_row_lock`
+  (`tests/integration/test_admin_services.py`, `asyncio.gather` con dos
+  sesiones distintas).
+- 2 tests nuevos que faltaban: expiración real de sesión por tiempo
+  (`test_me_with_expired_session_returns_401`, inserta una fila
+  `admin_sessions` ya vencida) y la rama 409 vía `DELETE` (antes solo
+  probada vía `PATCH`, aunque comparten la misma función) —
+  `test_409_on_delete_when_service_has_active_appointments`.
+- **Cifra de tests de RFC-009, confirmada con `pytest --collect-only`**
+  (hallazgo del juez: el resumen de entrega previo decía 33, el conteo
+  real de ANTES de este fix ya era 37 — 29 integración + 8 puros — y
+  tampoco coincidía): sumando los 3 tests nuevos de este fix (el de
+  concurrencia + los 2 de este punto), el total real de RFC-009 queda en
+  **40 tests** (32 integración + 8 puros). Verificar de nuevo con
+  `pytest --collect-only tests/integration/test_admin_*.py
+  tests/test_login_rate_limiter.py tests/test_appointments_cursor.py` si
+  se agrega algún test más — esta cifra es la que estaba desactualizada,
+  no un dato que se pueda fijar una vez y olvidar.

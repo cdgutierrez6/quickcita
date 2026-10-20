@@ -13,6 +13,7 @@ import logging
 
 from fastapi import FastAPI
 from sqlalchemy import text
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 # Importar settings aquí dispara el fail-fast de configuración (incluyendo
 # QUICKCITA_MASTER_KEY) en el momento en que se crea la app, no en el primer
@@ -38,6 +39,18 @@ def create_app() -> FastAPI:
         title="QuickCita API",
         version="0.1.0",
     )
+
+    # Hallazgo del juez (RFC-009): sin esto, `request.client.host` detrás
+    # de Traefik (reverse proxy del VPS, ya decidido en la arquitectura del
+    # portafolio) SIEMPRE es la IP del proxy, nunca la del cliente real —
+    # `interfaces/http/admin/auth_router.py::_client_ip` alimenta
+    # directamente la clave del rate limiter de login con ese valor
+    # (`LoginRateLimiter`). `trusted_hosts` viene de
+    # `settings.trusted_proxy_hosts` (ver `app/config.py`): default vacío
+    # == no confiar en NADA, el middleware queda como no-op hasta que se
+    # configure explícitamente con la IP real de Traefik en producción
+    # (ver README -> "Gaps abiertos de RFC-009").
+    app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=settings.trusted_proxy_hosts)
 
     @app.get("/health", tags=["infra"])
     async def health() -> dict[str, str]:

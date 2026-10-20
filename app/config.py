@@ -72,6 +72,31 @@ class Settings(BaseSettings):
     # entorno donde ya se configuró la api_key.
     internal_api_enabled: bool = False
 
+    # --- RFC-009 (hallazgo del juez): topología real de despliegue -------
+    # `interfaces/http/admin/auth_router.py::_client_ip` usa
+    # `request.client.host` para la clave del rate limiter de login
+    # (`LoginRateLimiter`). Detrás de Traefik como reverse proxy (decisión
+    # YA tomada de la arquitectura del VPS del portafolio de micro-apps,
+    # ver `devops-hostinger-senior`), ese `request.client.host` SIEMPRE es
+    # la IP del proxy, NUNCA la del cliente real — sin esto, el rate
+    # limiter ve una sola IP (la de Traefik) para TODOS los clientes, lo
+    # que en la práctica junta a todos los usuarios bajo la misma clave de
+    # rate limit (falsos positivos) o, peor, hace que el rate limit nunca
+    # distinga clientes.
+    #
+    # Lista separada por comas de las IPs/hosts del/los proxy(s) en los que
+    # SÍ se confía para reescribir `request.client`/`scheme` a partir de
+    # `X-Forwarded-For`/`X-Forwarded-Proto` (ver
+    # `app/main.py::create_app` -> `ProxyHeadersMiddleware`). Default
+    # `None` == lista vacía == **no se confía en NADA** — es el default
+    # seguro: sin configurar esto explícitamente, el middleware es un
+    # no-op (nunca reescribe el cliente) y el rate limiter sigue viendo la
+    # IP de conexión directa tal cual, documentado como gap explícito. En
+    # PRODUCCIÓN esto DEBE configurarse con la IP real del contenedor/red
+    # de Traefik, o el rate limiter seguirá viendo la IP del proxy para
+    # todos los clientes (ver README -> "Gaps abiertos de RFC-009").
+    quickcita_trusted_proxy_hosts: str | None = None
+
     # --- RFC-011: alertas por email (SMTP simple, decisión de negocio #3) --
     smtp_host: str | None = None
     smtp_port: int = 587
@@ -127,6 +152,21 @@ class Settings(BaseSettings):
         `QUICKCITA_MASTER_KEY` por su cuenta.
         """
         return base64.b64decode(self.quickcita_master_key)
+
+    @property
+    def trusted_proxy_hosts(self) -> list[str]:
+        """`quickcita_trusted_proxy_hosts` ya parseada a lista (separador
+        `,`, espacios recortados, vacíos descartados) — lo que espera
+        `ProxyHeadersMiddleware(trusted_hosts=...)` en `app/main.py`.
+        Lista vacía (default, nada configurado) == no confiar en ningún
+        proxy, ver el docstring del campo."""
+        if not self.quickcita_trusted_proxy_hosts:
+            return []
+        return [
+            host.strip()
+            for host in self.quickcita_trusted_proxy_hosts.split(",")
+            if host.strip()
+        ]
 
 
 settings = Settings()

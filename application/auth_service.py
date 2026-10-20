@@ -77,6 +77,19 @@ class LoginRateLimiter:
     Sin lock explícito: cada método es síncrono (sin `await` en medio), así
     que dentro de un solo proceso asyncio de un hilo no hay ventana de
     carrera entre leer y escribir `_failures`.
+
+    **Gap de seguridad real, ADEMÁS del de multi-instancia de arriba (no lo
+    reemplaza)**: la clave es `f"{ip}:{email_lower}"` (ver `rate_limit_key`)
+    — un atacante con acceso a varias IPs (un pool de proxies/VPN, o
+    simplemente IPv6 con /64 fácil de rotar) nunca acumula intentos
+    fallidos en la MISMA clave. Cada IP nueva contra el mismo `email`
+    empieza su propio contador en cero, así que el límite de
+    `max_attempts` nunca se alcanza por ese email — en la práctica, CUALQUIERA
+    que rote IP entre intentos puede seguir probando contraseñas contra un
+    email fijo sin que este limiter lo frene. Mitigación real (fuera de
+    alcance de esta tarea, decisión de producto para v2): limitar TAMBIÉN
+    por `email` solo (sin IP) con una ventana más laxa, y/o CAPTCHA tras N
+    intentos. v1 acepta este riesgo explícitamente — no es un descuido.
     """
 
     def __init__(

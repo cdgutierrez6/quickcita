@@ -90,6 +90,23 @@ class BusinessProfile(Base):
 
 
 class AdminUser(Base):
+    """RFC-009: usuario del panel admin (login por email/password, ver
+    `application/auth_service.py`).
+
+    `role` (hallazgo del juez, documentado explícitamente para que no
+    quede ambiguo): el CHECK constraint de abajo permite `'owner'` Y
+    `'staff_admin'`, pero HOY ningún código crea un `admin_user` con
+    `role='staff_admin'` — `interfaces/http/internal/onboarding_router.py`
+    (el único lugar que inserta filas en esta tabla) siempre pasa
+    `role="owner"` a mano. Esto es DIFERIDO a propósito (YAGNI: el schema
+    ya reserva el valor porque la migración 0001 lo decidió, pero nadie ha
+    pedido todavía un rol de "admin de staff" con permisos reducidos) — NO
+    es un hueco de seguridad activo: no hay RBAC que distinga 'owner' de
+    'staff_admin' en ningún router porque no hay ninguna fila con
+    'staff_admin' que ese RBAC necesite proteger. El día que se implemente
+    la creación de `staff_admin`, ESE es el momento de diseñar y cablear
+    el RBAC correspondiente — no antes."""
+
     __tablename__ = "admin_users"
 
     id: Mapped[uuid.UUID] = _uuid_pk()
@@ -100,6 +117,8 @@ class AdminUser(Base):
     )
     email: Mapped[str] = mapped_column(Text, nullable=False)
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    # Ver docstring de la clase: el schema permite 'staff_admin' pero
+    # ningún código lo crea todavía (deliberado, YAGNI).
     role: Mapped[str] = mapped_column(
         Text, nullable=False, server_default=text("'owner'")
     )
