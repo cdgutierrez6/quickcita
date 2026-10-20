@@ -51,6 +51,32 @@ class CustomerNotFoundError(DomainError):
     """No existe un `customer` registrado para el negocio/teléfono dados."""
 
 
+class InvalidCredentialsError(DomainError):
+    """`POST /api/v1/auth/login` con email/password que no coinciden (o el
+    email no existe). Se traduce a HTTP 401 genérico — nunca se distingue
+    "el email no existe" de "la contraseña es incorrecta", ver
+    `application/auth_service.py::authenticate`."""
+
+
+class RateLimitExceededError(DomainError):
+    """Demasiados intentos de login fallidos para la misma combinación
+    IP+email dentro de la ventana configurada (v1-simple, en memoria — ver
+    `application/auth_service.py::LoginRateLimiter`). Se traduce a HTTP 429."""
+
+
+class SessionNotFoundError(DomainError):
+    """La cookie de sesión del panel admin falta, no corresponde a ninguna
+    `admin_sessions` viva, o ya expiró. Se traduce a HTTP 401 genérico —
+    ver `interfaces/http/admin/dependencies.py::require_session`."""
+
+
+class ServiceHasActiveAppointmentsError(DomainError):
+    """Se intentó desactivar el ÚNICO `service` activo de un negocio
+    mientras todavía tiene citas `pending_provider`/`confirmed` que lo
+    referencian. Se traduce a HTTP 409 — ver
+    `application/services_catalog_service.py::update_service`."""
+
+
 class ExternalProviderError(DomainError):
     """Un proveedor externo (Cal.com, WhatsApp) falló de forma no recuperable
     dentro de los reintentos permitidos.

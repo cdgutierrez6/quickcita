@@ -63,6 +63,17 @@ class BusinessProfile(Base):
     is_active: Mapped[bool] = mapped_column(
         BOOLEAN, nullable=False, server_default=text("true")
     )
+    # RFC-009: flags que expone GET/PATCH /api/v1/reminders/settings — NO
+    # frenan todavía el envío real (application/reminder_service.py no las
+    # lee; cablear la aplicación del flag es trabajo futuro fuera del
+    # alcance de esta tarea, que solo pide el endpoint de lectura/escritura
+    # de la preferencia). Agregadas en la migración 0002, no en la 0001.
+    reminders_24h_enabled: Mapped[bool] = mapped_column(
+        BOOLEAN, nullable=False, server_default=text("true")
+    )
+    reminders_2h_enabled: Mapped[bool] = mapped_column(
+        BOOLEAN, nullable=False, server_default=text("true")
+    )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -112,6 +123,40 @@ class AdminUser(Base):
             text("lower(email)"),
             unique=True,
         ),
+    )
+
+
+class AdminSession(Base):
+    """RFC-009: sesión server-side de la cookie httpOnly del panel admin.
+
+    `token_hash` guarda sha256(token) — el token crudo (secrets.token_urlsafe,
+    alta entropía) nunca se persiste, solo viaja en la cookie del navegador.
+    No es un password: sha256 alcanza (no necesita argon2, ver
+    `application/auth_service.py`). `ON DELETE CASCADE` en `admin_user_id`
+    (a diferencia de las FKs a `business_profile`, que son RESTRICT): borrar
+    un admin_user debe arrastrar sus sesiones, no bloquearse por ellas — son
+    un artefacto de autenticación, no un dato de negocio."""
+
+    __tablename__ = "admin_sessions"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    admin_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("admin_users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    token_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        # UNIQUE sobre token_hash — igual al índice que crea la migración
+        # 0002 (mismo patrón de documentación ejecutable que
+        # idx_admin_users_email_lower en AdminUser, ver ese docstring).
+        Index("idx_admin_sessions_token_hash", "token_hash", unique=True),
+        Index("idx_admin_sessions_admin_user", "admin_user_id"),
     )
 
 
@@ -300,6 +345,11 @@ class Appointment(Base):
             name="appointments_status_check",
         ),
         Index("idx_appointments_staff_starts", "staff_id", "starts_at"),
+        # RFC-009: soporta `GET /api/v1/appointments` (admin panel), que
+        # filtra SIEMPRE por business_id (de la sesión, nunca del cliente) y
+        # ordena/pagina por starts_at — ver migración 0002 y
+        # application/appointments_service.py.
+        Index("idx_appointments_business_starts", "business_id", "starts_at"),
         Index(
             "idx_appointments_pending_provider",
             "created_at",
