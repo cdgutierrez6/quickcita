@@ -77,6 +77,14 @@ class ServiceHasActiveAppointmentsError(DomainError):
     `application/services_catalog_service.py::update_service`."""
 
 
+class PasswordResetTokenInvalidError(DomainError):
+    """El token de `POST /api/v1/auth/password-reset/confirm` no existe,
+    ya expiró, o ya se usó — se traduce a HTTP 400 genérico. Igual
+    principio que `InvalidCredentialsError`: nunca se distingue CUÁL de
+    las tres condiciones falló (filtrar eso ayudaría a un atacante a
+    saber si un token es "casi válido" — p. ej. expiró vs. nunca existió)."""
+
+
 class StaffHasActiveAppointmentsError(DomainError):
     """Se intentó desactivar un `staff` que todavía tiene citas
     `pending_provider`/`confirmed` que lo referencian. Se traduce a HTTP

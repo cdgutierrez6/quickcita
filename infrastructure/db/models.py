@@ -179,6 +179,53 @@ class AdminSession(Base):
     )
 
 
+class PasswordResetToken(Base):
+    """Hardening: tokens de un solo uso para el flujo de "olvidé mi
+    contraseña" del panel admin.
+
+    Mismo patrón que `AdminSession` (ver su docstring para el porqué
+    completo): `token_hash` guarda sha256(token) — el token crudo
+    (`secrets.token_urlsafe`, 32 bytes de entropía) nunca se persiste,
+    solo viaja en el link del email. No es un password: sha256 alcanza
+    (no argon2) porque es un secreto de alta entropía elegido por la
+    máquina, no una contraseña de baja entropía elegida por un humano —
+    igual razonamiento que `application/auth_service.py`.
+
+    `used_at` (nullable, se setea al confirmar) es lo que hace el token
+    DE UN SOLO USO — `application/auth_service.py::confirm_password_reset`
+    lo trata como inválido si ya tiene valor, incluso si `expires_at`
+    todavía no pasó. `ON DELETE CASCADE` en `admin_user_id` — igual que
+    `admin_sessions`, es un artefacto de autenticación, no un dato de
+    negocio: borrar un admin_user debe arrastrar sus tokens de reset
+    pendientes, no bloquearse por ellos."""
+
+    __tablename__ = "password_reset_tokens"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    admin_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("admin_users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    token_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        # UNIQUE sobre token_hash — igual patrón que
+        # idx_admin_sessions_token_hash en AdminSession.
+        Index("idx_password_reset_tokens_token_hash", "token_hash", unique=True),
+        # Para la limpieza futura de tokens expirados/usados de un admin
+        # concreto (no hay un cron para eso en v1, pero el índice evita un
+        # seq scan cuando lo haya) — mismo motivo que
+        # idx_admin_sessions_admin_user.
+        Index("idx_password_reset_tokens_admin_user", "admin_user_id"),
+    )
+
+
 class IdempotencyKey(Base):
     __tablename__ = "idempotency_keys"
 

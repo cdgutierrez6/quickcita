@@ -21,7 +21,9 @@ aplica a un token de 32 bytes aleatorios.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -32,12 +34,23 @@ from argon2.exceptions import VerifyMismatchError, VerificationError, InvalidHas
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from domain.errors import InvalidCredentialsError, RateLimitExceededError, SessionNotFoundError
-from infrastructure.db.models import AdminSession, AdminUser, BusinessProfile
+from domain.errors import (
+    InvalidCredentialsError,
+    PasswordResetTokenInvalidError,
+    RateLimitExceededError,
+    SessionNotFoundError,
+)
+from infrastructure.db.models import AdminSession, AdminUser, BusinessProfile, PasswordResetToken
+from infrastructure.email import EmailSendError, send_password_reset_email
+
+logger = logging.getLogger("quickcita.auth")
 
 SESSION_COOKIE_NAME = "qc_admin_session"
 SESSION_TTL = timedelta(days=7)
 _SESSION_TOKEN_BYTES = 32
+
+PASSWORD_RESET_TTL = timedelta(hours=1)
+_PASSWORD_RESET_TOKEN_BYTES = 32
 
 _password_hasher = PasswordHasher()
 
@@ -111,22 +124,15 @@ class LoginRateLimiter:
         self._failures: dict[str, list[datetime]] = {}
         self._email_only_failures: dict[str, list[datetime]] = {}
 
-    @staticmethod
-    def _prune_list(
-        attempts: list[datetime], *, window: timedelta, now: datetime
-    ) -> list[datetime]:
-        cutoff = now - window
-        return [t for t in attempts if t > cutoff]
-
     def _prune(self, key: str, now: datetime) -> list[datetime]:
-        attempts = self._prune_list(
+        attempts = _prune_sliding_window(
             self._failures.get(key, []), window=self._window, now=now
         )
         self._failures[key] = attempts
         return attempts
 
     def _prune_email_only(self, email_key: str, now: datetime) -> list[datetime]:
-        attempts = self._prune_list(
+        attempts = _prune_sliding_window(
             self._email_only_failures.get(email_key, []),
             window=self._email_only_window,
             now=now,
@@ -175,12 +181,72 @@ def _normalize_email(email: str) -> str:
     return email.strip().lower()
 
 
-# Singleton de proceso — mismo patrón que `_password_hasher` arriba: un
-# solo `PasswordHasher`/`LoginRateLimiter` reusado, no uno nuevo por
-# request. `interfaces/http/admin/auth_router.py` importa esta instancia
-# directamente (no una fábrica) precisamente para que los contadores
-# persistan entre requests dentro del mismo proceso.
+def _prune_sliding_window(
+    attempts: list[datetime], *, window: timedelta, now: datetime
+) -> list[datetime]:
+    """Única fuente de verdad de la poda de ventana deslizante — usada
+    tanto por `LoginRateLimiter` como por `EmailRateLimiter` (reset de
+    password). Antes vivía como método estático de `LoginRateLimiter`;
+    se sube a nivel de módulo porque ahora son DOS limitadores los que la
+    necesitan (REGLA #9: una sola fuente de verdad, sin duplicación)."""
+    cutoff = now - window
+    return [t for t in attempts if t > cutoff]
+
+
+class EmailRateLimiter:
+    """Ventana deslizante en memoria, por email normalizado — SIN IP.
+
+    A diferencia de `LoginRateLimiter` (que distingue fallos de intentos
+    exitosos, porque el objetivo es frenar fuerza bruta de credenciales),
+    este limitador cuenta CUALQUIER intento (`check_and_record` suma el
+    intento actual de una vez, no hay un `record_failure` separado) — el
+    objetivo acá es frenar SPAM de emails hacia una víctima (reset de
+    password RFC-hardening), no fuerza bruta: cada solicitud, exista o no
+    el email detrás, cuesta un correo real si se deja sin límite.
+
+    Por lo mismo tampoco tiene una clave `ip:email` — el ataque que
+    importa frenar es "¿cuántos emails le llegaron a esta víctima?", no
+    "¿desde dónde los pidieron?". `check_and_record` se llama ANTES de
+    saber si el email existe (ver
+    `interfaces/http/admin/auth_router.py::request_password_reset`),
+    para que el 429 tenga el MISMO timing/comportamiento exista o no la
+    cuenta — igual principio que el 401 genérico de login, aplicado al
+    429: ninguna señal observable debe filtrar existencia.
+
+    v1-simple a propósito, mismo diccionario-por-proceso que
+    `LoginRateLimiter` — limitación de multi-instancia documentada igual
+    (ver ese docstring), no repetida aquí."""
+
+    def __init__(self, *, max_attempts: int, window: timedelta) -> None:
+        self._max_attempts = max_attempts
+        self._window = window
+        self._attempts: dict[str, list[datetime]] = {}
+
+    def check_and_record(self, email: str, *, now: datetime | None = None) -> None:
+        now = now or _utcnow()
+        key = _normalize_email(email)
+        attempts = _prune_sliding_window(
+            self._attempts.get(key, []), window=self._window, now=now
+        )
+        if len(attempts) >= self._max_attempts:
+            self._attempts[key] = attempts
+            raise RateLimitExceededError(
+                f"demasiadas solicitudes de reset de password para email={key!r}"
+            )
+        attempts.append(now)
+        self._attempts[key] = attempts
+
+
+# Singletons de proceso — mismo patrón que `_password_hasher` arriba: una
+# sola instancia reusada, no una nueva por request. Los routers importan
+# estas instancias directamente (no una fábrica) precisamente para que
+# los contadores persistan entre requests dentro del mismo proceso.
 login_rate_limiter = LoginRateLimiter()
+# 5 solicitudes/hora por email — más laxo que el contador ip:email del
+# login (no es fuerza bruta, es spam de bandeja de entrada), pero real:
+# sin límite, cualquiera podría bombardear el correo de un admin
+# repitiendo este POST.
+password_reset_rate_limiter = EmailRateLimiter(max_attempts=5, window=timedelta(hours=1))
 
 
 def rate_limit_key(*, client_ip: str, email: str) -> str:
@@ -331,3 +397,119 @@ async def get_owner_contact_email(session: AsyncSession, business_id: UUID) -> s
         )
     )
     return result.scalars().first()
+
+
+# --------------------------------------------------------------------- #
+# Hardening: "olvidé mi contraseña" — RFC password-reset.
+# --------------------------------------------------------------------- #
+
+
+async def request_password_reset(
+    session: AsyncSession, *, email: str, reset_link_base: str
+) -> None:
+    """`POST /api/v1/auth/password-reset/request`. El caller (router)
+    SIEMPRE responde 202 genérico sin importar qué devuelve esta función
+    — nunca revela si el email existe (mismo principio que
+    `authenticate`). El rate limit por email (`password_reset_rate_limiter`)
+    se consulta en el router ANTES de llegar aquí, para que el 429 tenga
+    el MISMO timing exista o no la cuenta.
+
+    Si el `admin_user` existe: genera un token de alta entropía
+    (`secrets.token_urlsafe`), guarda SOLO su hash sha256 (ver docstring
+    de `infrastructure/db/models.py::PasswordResetToken` — no es un
+    password, es un token de 256 bits), y manda el email con el link
+    armado (`reset_link_base` + `?token=...`, ambos parámetros resueltos
+    por el caller — esta función nunca lee `app.config.settings`
+    directamente, regla de capas del resto de `application/`).
+
+    Si NO existe: no toca la DB en absoluto — ni siquiera un `INSERT`
+    descartado, para no dejar ningún rastro distinguible entre "existe" y
+    "no existe" más allá del propio contenido de la respuesta (que ya es
+    idéntico)."""
+    result = await session.execute(
+        select(AdminUser.id, AdminUser.email).where(
+            func.lower(AdminUser.email) == _normalize_email(email)
+        )
+    )
+    row = result.first()
+    if row is None:
+        return
+
+    admin_user_id, real_email = row
+    raw_token = secrets.token_urlsafe(_PASSWORD_RESET_TOKEN_BYTES)
+    session.add(
+        PasswordResetToken(
+            admin_user_id=admin_user_id,
+            token_hash=_hash_token(raw_token),
+            expires_at=_utcnow() + PASSWORD_RESET_TTL,
+        )
+    )
+    await session.commit()
+
+    reset_link = f"{reset_link_base.rstrip('/')}?token={raw_token}"
+    try:
+        # `send_password_reset_email` es síncrona (smtplib, hasta 10s de
+        # timeout) — correrla directo bloquearía el event loop completo,
+        # mismo motivo que `asyncio.to_thread(send_alert_email, ...)` en
+        # `application/booking_use_case.py`.
+        await asyncio.to_thread(
+            send_password_reset_email, to_email=real_email, reset_link=reset_link
+        )
+    except EmailSendError as exc:
+        # El token YA quedó guardado (commit de arriba) — un fallo del
+        # envío NUNCA debe filtrarse al cliente HTTP (seguiría
+        # respondiendo 202 genérico) ni tumbar el flujo, mismo principio
+        # que `infrastructure/alerting.py::send_alert_email`. Se loguea
+        # con el admin_user_id (nunca el token crudo) para que alguien
+        # pueda investigar/reenviar manualmente si hace falta.
+        logger.error(
+            "password_reset_email_failed",
+            extra={"admin_user_id": str(admin_user_id), "error": str(exc)},
+        )
+
+
+async def confirm_password_reset(
+    session: AsyncSession, *, raw_token: str, new_password: str
+) -> None:
+    """`POST /api/v1/auth/password-reset/confirm`. Valida hash + expiry +
+    no-usado — lanza `PasswordResetTokenInvalidError` (-> HTTP 400
+    genérico) si CUALQUIERA de las tres condiciones falla, sin distinguir
+    cuál (mismo principio que `SessionNotFoundError`/`InvalidCredentialsError`).
+
+    Si es válido: hashea `new_password` con argon2 (mismo `_password_hasher`
+    que `authenticate`), actualiza `admin_users.password_hash`, marca el
+    token usado (`used_at`, no se puede reusar), e INVALIDA TODAS las
+    sesiones activas de ese `admin_user` (borra sus filas de
+    `admin_sessions`) — fuerza re-login en todos los dispositivos tras un
+    reset: si alguien más tenía una sesión secuestrada, este reset la
+    cierra también, no solo cambia el password."""
+    token_hash = _hash_token(raw_token)
+    now = _utcnow()
+    result = await session.execute(
+        select(PasswordResetToken).where(PasswordResetToken.token_hash == token_hash)
+    )
+    token_row = result.scalar_one_or_none()
+    if (
+        token_row is None
+        or token_row.used_at is not None
+        or token_row.expires_at <= now
+    ):
+        raise PasswordResetTokenInvalidError(
+            "token de reset inválido, expirado o ya usado"
+        )
+
+    admin_user = await session.get(AdminUser, token_row.admin_user_id)
+    if admin_user is None:
+        # No debería ocurrir (ON DELETE CASCADE borraría este token si el
+        # admin_user se borrara) — tratarlo igual que un token inválido en
+        # vez de un 500 sin contexto.
+        raise PasswordResetTokenInvalidError("admin_user del token ya no existe")
+
+    admin_user.password_hash = _password_hasher.hash(new_password)
+    token_row.used_at = now
+    await session.execute(
+        AdminSession.__table__.delete().where(
+            AdminSession.admin_user_id == admin_user.id
+        )
+    )
+    await session.commit()

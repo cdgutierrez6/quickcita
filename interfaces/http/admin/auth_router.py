@@ -20,8 +20,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from application import auth_service
-from domain.errors import InvalidCredentialsError, RateLimitExceededError
+from domain.errors import (
+    InvalidCredentialsError,
+    PasswordResetTokenInvalidError,
+    RateLimitExceededError,
+)
 from infrastructure.db.models import BusinessProfile
 from interfaces.http.admin.dependencies import require_session
 from interfaces.http.dependencies import get_session
@@ -43,6 +48,20 @@ class MeResponse(BaseModel):
     business_id: UUID
     business_name: str
     owner_contact_email: str | None
+
+
+class PasswordResetRequestRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+
+
+class PasswordResetConfirmRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+    # Mínimo defensivo razonable para una contraseña NUEVA — el login
+    # (LoginRequest.password arriba) solo valida contra un hash YA
+    # existente, así que su min_length=1 no aplica aquí: esto es el único
+    # punto del sistema donde se CREA un password nuevo fuera del
+    # onboarding interno.
+    new_password: str = Field(min_length=8, max_length=256)
 
 
 def _client_ip(request: Request) -> str:
@@ -126,3 +145,46 @@ async def me(
         business_name=business.name,
         owner_contact_email=owner_contact_email,
     )
+
+
+# --------------------------------------------------------------------- #
+# Hardening: "olvidé mi contraseña".
+# --------------------------------------------------------------------- #
+
+
+@router.post("/password-reset/request", status_code=202)
+async def request_password_reset(
+    payload: PasswordResetRequestRequest,
+    session: AsyncSession = Depends(get_session),
+) -> None:
+    """SIEMPRE 202 genérico — nunca revela si el email existe (mismo
+    principio que `/login`). El rate limit (solo-email, ver
+    `auth_service.password_reset_rate_limiter`) se consulta ANTES de
+    saber si el email existe, para que el 429 tenga el MISMO timing en
+    ambos casos (de otro modo, un 429 que solo aparece para emails reales
+    sería en sí mismo una forma de enumeración de usuarios)."""
+    try:
+        auth_service.password_reset_rate_limiter.check_and_record(payload.email)
+    except RateLimitExceededError:
+        raise HTTPException(status_code=429, detail="too_many_attempts") from None
+
+    reset_link_base = f"{settings.panel_base_url.rstrip('/')}/reset-password"
+    await auth_service.request_password_reset(
+        session, email=payload.email, reset_link_base=reset_link_base
+    )
+    return None
+
+
+@router.post("/password-reset/confirm", status_code=204)
+async def confirm_password_reset(
+    payload: PasswordResetConfirmRequest,
+    session: AsyncSession = Depends(get_session),
+) -> None:
+    try:
+        await auth_service.confirm_password_reset(
+            session, raw_token=payload.token, new_password=payload.new_password
+        )
+    except PasswordResetTokenInvalidError:
+        # 400 genérico — nunca distingue "no existe" de "expiró" de "ya
+        # se usó" (ver docstring de PasswordResetTokenInvalidError).
+        raise HTTPException(status_code=400, detail="invalid_reset_token") from None
