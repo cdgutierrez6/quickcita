@@ -1,11 +1,10 @@
-# CI de QuickCita — corre la suite completa (unitarios + integración) contra
-# un Postgres real de verdad (`services:`), no mockeado. Es la pieza que
-# cierra el hueco de `tests/integration/conftest.py`: esa máquina Windows no
-# tiene un servicio Postgres ya arriba, así que localmente el fixture usa
-# initdb/pg_ctl; aquí el runner YA trae el servicio, así que el fixture solo
-# se conecta (ver QUICKCITA_TEST_DATABASE_URL abajo y el docstring de
-# tests/integration/conftest.py). Ver README → "Limitaciones conocidas de
-# este entorno" para el contexto completo.
+# CI de QuickCita — dos jobs independientes en PARALELO (no se bloquean
+# entre sí): `test` (backend, pytest contra un Postgres real de verdad) y
+# `panel` (RFC-009: el panel Next.js de `panel/`, build + type-check +
+# tests de componentes). Son dos subproyectos desplegables por separado
+# en el mismo repo (decisión de arquitectura ya tomada) — su CI refleja
+# eso: ninguno necesita que el otro termine primero (`needs:` deliberadamente
+# ausente en `panel`).
 name: CI
 
 on:
@@ -15,6 +14,15 @@ on:
     branches: [develop, master]
 
 jobs:
+  # Backend (FastAPI) — corre la suite completa (unitarios + integración)
+  # contra un Postgres real de verdad (`services:`), no mockeado. Es la
+  # pieza que cierra el hueco de `tests/integration/conftest.py`: esa
+  # máquina Windows no tiene un servicio Postgres ya arriba, así que
+  # localmente el fixture usa initdb/pg_ctl; aquí el runner YA trae el
+  # servicio, así que el fixture solo se conecta (ver
+  # QUICKCITA_TEST_DATABASE_URL abajo y el docstring de
+  # tests/integration/conftest.py). Ver README → "Limitaciones conocidas
+  # de este entorno" para el contexto completo.
   test:
     runs-on: ubuntu-latest
 
@@ -71,3 +79,42 @@ jobs:
 
       - name: Correr la suite completa (pytest tests/ -v)
         run: pytest tests/ -v
+
+  # Panel (Next.js 15, RFC-009) — build + type-check + tests de
+  # componentes (Vitest + React Testing Library). NO corre el smoke test
+  # E2E de Playwright aquí (ver panel/e2e/README.md → "Qué NO cubre este
+  # smoke test": necesita el patrón initdb/pg_ctl + uvicorn real de
+  # scripts/run_e2e.py, que todavía no está conectado a la rama CI de ese
+  # script — queda fuera del alcance de esta tarea).
+  panel:
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: panel
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: panel/package-lock.json
+
+      - name: Instalar dependencias (npm ci)
+        run: npm ci
+
+      - name: Type-check (tsc --noEmit)
+        run: npm run type-check
+
+      - name: Lint (ESLint)
+        run: npm run lint
+
+      - name: Tests de componentes (Vitest + React Testing Library)
+        run: npm test
+
+      - name: Build de producción (next build)
+        run: npm run build
