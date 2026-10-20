@@ -64,67 +64,115 @@ def _utcnow() -> datetime:
 
 
 class LoginRateLimiter:
-    """Ventana deslizante en memoria, por clave `f"{ip}:{email_lower}"`.
+    """DOS ventanas deslizantes en memoria, independientes:
 
-    v1-simple a propósito: un diccionario por proceso, sin persistencia ni
-    coordinación entre instancias. Documentado como limitación conocida, NO
-    un descuido — si el servicio llega a escalar a más de un proceso/
-    instancia detrás de un balanceador, cada uno tendría su propio contador
-    y el rate limit efectivo se multiplicaría por el número de instancias.
-    La migración a un store compartido (Redis INCR+EXPIRE, o similar) es
-    trabajo futuro explícitamente fuera de alcance de esta tarea.
+    1. **`_failures`** — por clave `f"{ip}:{email_lower}"` (ver
+       `rate_limit_key`), `max_attempts`/`window` (default 5/15min). Rápida
+       y estricta: frena fuerza bruta LOCAL (un atacante insistiendo desde
+       la MISMA IP contra el mismo email).
+    2. **`_email_only_failures`** — por `email_lower` SOLO, sin IP (ver
+       `_normalize_email`), `email_only_max_attempts`/`email_only_window`
+       (default 25/1h). Más laxa a propósito (un negocio real con varios
+       empleados que se equivocan de contraseña desde IPs distintas no debe
+       bloquearse con el mismo umbral agresivo que el contador #1), pero
+       REAL: existe precisamente para frenar fuerza bruta DISTRIBUIDA.
+
+    **Por qué dos contadores y no uno**: el contador #1 es evadible rotando
+    IP contra el mismo email (un atacante con un pool de proxies/VPN, o
+    IPv6 con /64 fácil de rotar, nunca acumula dos fallos en la MISMA clave
+    `ip:email` — cada IP nueva empieza su propio contador en cero). El
+    contador #2 cierra ESE gap: agrupa los fallos por email sin importar la
+    IP, así que rotar IP ya no resetea el progreso del atacante hacia el
+    bloqueo. `check()` bloquea (`RateLimitExceededError`) si CUALQUIERA de
+    los dos contadores se agotó — ambos deben estar libres para pasar.
+
+    v1-simple a propósito (igual que antes): un diccionario por proceso,
+    sin persistencia ni coordinación entre instancias — limitación conocida
+    de escalado horizontal, documentada, no un descuido; la migración a un
+    store compartido (Redis INCR+EXPIRE) es trabajo futuro fuera de alcance.
 
     Sin lock explícito: cada método es síncrono (sin `await` en medio), así
     que dentro de un solo proceso asyncio de un hilo no hay ventana de
-    carrera entre leer y escribir `_failures`.
-
-    **Gap de seguridad real, ADEMÁS del de multi-instancia de arriba (no lo
-    reemplaza)**: la clave es `f"{ip}:{email_lower}"` (ver `rate_limit_key`)
-    — un atacante con acceso a varias IPs (un pool de proxies/VPN, o
-    simplemente IPv6 con /64 fácil de rotar) nunca acumula intentos
-    fallidos en la MISMA clave. Cada IP nueva contra el mismo `email`
-    empieza su propio contador en cero, así que el límite de
-    `max_attempts` nunca se alcanza por ese email — en la práctica, CUALQUIERA
-    que rote IP entre intentos puede seguir probando contraseñas contra un
-    email fijo sin que este limiter lo frene. Mitigación real (fuera de
-    alcance de esta tarea, decisión de producto para v2): limitar TAMBIÉN
-    por `email` solo (sin IP) con una ventana más laxa, y/o CAPTCHA tras N
-    intentos. v1 acepta este riesgo explícitamente — no es un descuido.
+    carrera entre leer y escribir cualquiera de los dos diccionarios.
     """
 
     def __init__(
-        self, *, max_attempts: int = 5, window: timedelta = timedelta(minutes=15)
+        self,
+        *,
+        max_attempts: int = 5,
+        window: timedelta = timedelta(minutes=15),
+        email_only_max_attempts: int = 25,
+        email_only_window: timedelta = timedelta(hours=1),
     ) -> None:
         self._max_attempts = max_attempts
         self._window = window
+        self._email_only_max_attempts = email_only_max_attempts
+        self._email_only_window = email_only_window
         self._failures: dict[str, list[datetime]] = {}
+        self._email_only_failures: dict[str, list[datetime]] = {}
+
+    @staticmethod
+    def _prune_list(
+        attempts: list[datetime], *, window: timedelta, now: datetime
+    ) -> list[datetime]:
+        cutoff = now - window
+        return [t for t in attempts if t > cutoff]
 
     def _prune(self, key: str, now: datetime) -> list[datetime]:
-        cutoff = now - self._window
-        attempts = [t for t in self._failures.get(key, []) if t > cutoff]
+        attempts = self._prune_list(
+            self._failures.get(key, []), window=self._window, now=now
+        )
         self._failures[key] = attempts
         return attempts
 
-    def check(self, key: str, *, now: datetime | None = None) -> None:
-        """Lanza `RateLimitExceededError` si `key` ya agotó sus intentos
-        dentro de la ventana vigente. Debe llamarse ANTES de verificar la
+    def _prune_email_only(self, email_key: str, now: datetime) -> list[datetime]:
+        attempts = self._prune_list(
+            self._email_only_failures.get(email_key, []),
+            window=self._email_only_window,
+            now=now,
+        )
+        self._email_only_failures[email_key] = attempts
+        return attempts
+
+    def check(self, key: str, *, email: str, now: datetime | None = None) -> None:
+        """Lanza `RateLimitExceededError` si CUALQUIERA de los dos
+        contadores (`ip:email` o solo-`email`) ya agotó sus intentos dentro
+        de su ventana vigente. Debe llamarse ANTES de verificar la
         contraseña — un atacante no debe poder seguir probando contraseñas
         indefinidamente solo porque cada intento individual falla rápido."""
         now = now or _utcnow()
         if len(self._prune(key, now)) >= self._max_attempts:
             raise RateLimitExceededError(
-                f"demasiados intentos de login para key={key!r}"
+                f"demasiados intentos de login (ip:email) para key={key!r}"
+            )
+        email_key = _normalize_email(email)
+        if len(self._prune_email_only(email_key, now)) >= self._email_only_max_attempts:
+            raise RateLimitExceededError(
+                f"demasiados intentos de login (solo-email, IP rotada) para "
+                f"email={email_key!r}"
             )
 
-    def record_failure(self, key: str, *, now: datetime | None = None) -> None:
+    def record_failure(
+        self, key: str, *, email: str, now: datetime | None = None
+    ) -> None:
         now = now or _utcnow()
         self._prune(key, now)
         self._failures.setdefault(key, []).append(now)
 
-    def reset(self, key: str) -> None:
+        email_key = _normalize_email(email)
+        self._prune_email_only(email_key, now)
+        self._email_only_failures.setdefault(email_key, []).append(now)
+
+    def reset(self, key: str, *, email: str) -> None:
         """Se llama tras un login EXITOSO — un admin que por fin acertó su
-        contraseña no debe seguir cargando los intentos fallidos previos."""
+        contraseña no debe seguir cargando los intentos fallidos previos en
+        NINGUNO de los dos contadores."""
         self._failures.pop(key, None)
+        self._email_only_failures.pop(_normalize_email(email), None)
+
+
+def _normalize_email(email: str) -> str:
+    return email.strip().lower()
 
 
 # Singleton de proceso — mismo patrón que `_password_hasher` arriba: un
@@ -136,7 +184,7 @@ login_rate_limiter = LoginRateLimiter()
 
 
 def rate_limit_key(*, client_ip: str, email: str) -> str:
-    return f"{client_ip}:{email.strip().lower()}"
+    return f"{client_ip}:{_normalize_email(email)}"
 
 
 # --------------------------------------------------------------------- #

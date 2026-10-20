@@ -73,7 +73,7 @@ async def login(
     key = auth_service.rate_limit_key(client_ip=_client_ip(request), email=payload.email)
 
     try:
-        auth_service.login_rate_limiter.check(key)
+        auth_service.login_rate_limiter.check(key, email=payload.email)
     except RateLimitExceededError:
         raise HTTPException(status_code=429, detail="too_many_attempts") from None
 
@@ -82,12 +82,12 @@ async def login(
             session, email=payload.email, password=payload.password
         )
     except InvalidCredentialsError:
-        auth_service.login_rate_limiter.record_failure(key)
+        auth_service.login_rate_limiter.record_failure(key, email=payload.email)
         # 401 genérico — nunca revela si el email existe (ver docstring de
         # application/auth_service.py::authenticate).
         raise HTTPException(status_code=401, detail="invalid_credentials") from None
 
-    auth_service.login_rate_limiter.reset(key)
+    auth_service.login_rate_limiter.reset(key, email=payload.email)
     raw_token = await auth_service.create_session(session, authenticated.admin_user_id)
     _set_session_cookie(response, raw_token)
 
