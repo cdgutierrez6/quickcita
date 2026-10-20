@@ -46,11 +46,39 @@ class Settings(BaseSettings):
     # (infrastructure/webhook_signature.py::MetaCloudApiVerifier), no aquí.
     quickcita_meta_app_secret: str | None = None
 
+    # Verify token del challenge GET de verificación de Meta (RFC-005) — NO
+    # es el App Secret (eso firma el POST); es un string arbitrario que se
+    # configura igual en el Meta Developer Portal y aquí, para que Meta
+    # confirme que es dueño del callback URL antes de empezar a mandar
+    # eventos. Opcional por el mismo motivo que quickcita_meta_app_secret.
+    quickcita_meta_webhook_verify_token: str | None = None
+
     # Auth Token de Twilio — reservado para cuando TwilioVerifier deje de
     # estar pendiente de implementación (decisión de negocio #2). Se agrega
     # ya el campo en Settings para que, el día que se complete el adaptador,
     # no haga falta tocar esta capa de configuración.
     quickcita_twilio_auth_token: str | None = None
+
+    # --- RFC-010: onboarding interno ---------------------------------
+    # Header X-Internal-Api-Key que protege interfaces/http/internal/
+    # onboarding_router.py. Sin valor configurado, el router NO se monta
+    # (ver internal_api_enabled) — nunca expuesto "porque sí" en una ruta
+    # pública sin protección.
+    quickcita_internal_api_key: str | None = None
+    # Flag explícito además del api_key: montar el router de onboarding es
+    # una decisión operativa aparte de "la clave existe". Default False
+    # a propósito — hay que decidir expresamente exponerlo, incluso en un
+    # entorno donde ya se configuró la api_key.
+    internal_api_enabled: bool = False
+
+    # --- RFC-011: alertas por email (SMTP simple, decisión de negocio #3) --
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_user: str | None = None
+    smtp_password: str | None = None
+    smtp_from: str | None = None
+    smtp_use_tls: bool = True
+    alert_email_to: str | None = None
 
     @field_validator("quickcita_master_key")
     @classmethod
