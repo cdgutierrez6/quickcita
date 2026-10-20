@@ -28,8 +28,16 @@ from interfaces.http.admin.services_router import router as admin_services_route
 from interfaces.http.admin.staff_router import router as admin_staff_router
 from interfaces.http.webhooks.calcom_webhook import router as calcom_webhook_router
 from interfaces.http.webhooks.whatsapp_webhook import router as whatsapp_webhook_router
+from middleware.security_headers import SecurityHeadersMiddleware
 
 logger = logging.getLogger("quickcita.app")
+
+# Hardening: entornos donde NO se envía Strict-Transport-Security (ver
+# middleware/security_headers.py) porque corren sobre HTTP sin TLS —
+# "development" es el default real de `settings.environment` (ver
+# app/config.py y .env.example); "dev"/"local"/"test" se aceptan también
+# por si algún entorno futuro usa otro de esos nombres equivalentes.
+_NON_TLS_ENVIRONMENTS = frozenset({"development", "dev", "local", "test"})
 
 
 def create_app() -> FastAPI:
@@ -38,6 +46,14 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="QuickCita API",
         version="0.1.0",
+    )
+
+    # Hardening: headers de seguridad en TODA respuesta (nosniff, DENY
+    # framing, referrer-policy, y HSTS fuera de dev/test — ver docstring de
+    # SecurityHeadersMiddleware para el porqué de HSTS condicional).
+    app.add_middleware(
+        SecurityHeadersMiddleware,
+        include_hsts=settings.environment.strip().lower() not in _NON_TLS_ENVIRONMENTS,
     )
 
     # Hallazgo del juez (RFC-009): sin esto, `request.client.host` detrás
