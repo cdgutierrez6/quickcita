@@ -175,6 +175,82 @@ async def test_delete_is_soft_never_removes_the_row(
         assert row.is_active is False
 
 
+async def test_patch_with_explicit_null_price_cents_resets_it_to_zero(
+    session_factory: async_sessionmaker,
+) -> None:
+    """Hallazgo del juez: `update_service` trataba "price_cents no vino en
+    el payload" IGUAL que "vino explícitamente como null"
+    (`if price_cents is not None`), así que un PATCH con
+    `{"price_cents": null}` nunca limpiaba el precio. Fix: mismo patrón
+    `*_set` que `cal_com_user_id_set` (ver `staff_router.py`), pero el
+    "limpio" para ESTE campo es `0` (el servicio queda gratis/sin precio),
+    no SQL NULL — `services.price_cents` es `NOT NULL DEFAULT 0`
+    (ver `infrastructure/db/models.py`), igual sentinel que ya usa
+    `create_service` cuando no mandan precio."""
+    _business_id, _admin_id, email = await seed_business_with_admin(
+        session_factory, password=_PASSWORD
+    )
+    app = build_admin_app(session_factory)
+
+    with TestClient(app) as client:
+        cookies = await _login_cookies(client, email)
+        service = client.post(
+            "/api/v1/services",
+            json={"name": "Corte premium", "duration_minutes": 30, "price_cents": 50000},
+            cookies=cookies,
+        ).json()
+        assert service["price_cents"] == 50000
+
+        response = client.patch(
+            f"/api/v1/services/{service['id']}",
+            json={"price_cents": None},
+            cookies=cookies,
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["price_cents"] == 0
+
+    async with session_factory() as session:
+        row = await session.get(Service, uuid.UUID(service["id"]))
+        assert row.price_cents == 0
+
+
+async def test_patch_without_price_cents_field_leaves_price_intact(
+    session_factory: async_sessionmaker,
+) -> None:
+    """Caso contrario al de arriba, para no romperlo con el fix: un PATCH
+    que NO incluye `price_cents` en el body (p. ej. solo renombra el
+    servicio) debe dejar el precio existente intacto — `price_cents_set`
+    debe ser `False` cuando el campo no vino, no cuando vino `null`."""
+    _business_id, _admin_id, email = await seed_business_with_admin(
+        session_factory, password=_PASSWORD
+    )
+    app = build_admin_app(session_factory)
+
+    with TestClient(app) as client:
+        cookies = await _login_cookies(client, email)
+        service = client.post(
+            "/api/v1/services",
+            json={"name": "Corte premium", "duration_minutes": 30, "price_cents": 50000},
+            cookies=cookies,
+        ).json()
+        assert service["price_cents"] == 50000
+
+        response = client.patch(
+            f"/api/v1/services/{service['id']}",
+            json={"name": "Corte premium (renombrado)"},
+            cookies=cookies,
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["price_cents"] == 50000
+    assert response.json()["name"] == "Corte premium (renombrado)"
+
+    async with session_factory() as session:
+        row = await session.get(Service, uuid.UUID(service["id"]))
+        assert row.price_cents == 50000
+
+
 async def test_409_when_deactivating_the_only_active_service_with_live_appointments(
     session_factory: async_sessionmaker, db_conn: "asyncpg.Connection"  # noqa: F821
 ) -> None:
