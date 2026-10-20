@@ -67,7 +67,9 @@ export function ServicesClient({ initialServices, includeInactive, loadError }: 
       router.refresh();
     } catch (err) {
       // El 409 ("tiene citas activas") se muestra tal cual lo traduce
-      // describeError — nunca un error genérico para este caso concreto.
+      // describeError, DENTRO del ConfirmDialog (prop `error`) — el modal
+      // sigue abierto tras el fallo y es ahí donde está el foco del
+      // usuario; un banner en la página, detrás del overlay, no se vería.
       setRowError(describeError(err));
     } finally {
       setDeactivating(false);
@@ -93,7 +95,6 @@ export function ServicesClient({ initialServices, includeInactive, loadError }: 
       </div>
 
       {loadError && <ErrorBanner message={loadError} onRetry={() => router.refresh()} />}
-      {rowError && <ErrorBanner message={rowError} onRetry={() => setRowError(null)} />}
 
       {!loadError && services.length === 0 ? (
         <EmptyState
@@ -174,8 +175,12 @@ export function ServicesClient({ initialServices, includeInactive, loadError }: 
         confirmLabel="Desactivar"
         danger
         loading={deactivating}
+        error={rowError}
         onConfirm={confirmDeactivate}
-        onCancel={() => setPendingDeactivate(null)}
+        onCancel={() => {
+          setPendingDeactivate(null);
+          setRowError(null);
+        }}
       />
     </div>
   );

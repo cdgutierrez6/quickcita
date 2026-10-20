@@ -4,9 +4,12 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 
 import { Button } from "@/components/Button";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { EmptyState } from "@/components/EmptyState";
 import { ErrorBanner } from "@/components/ErrorBanner";
-import type { ServiceResponse, StaffResponse } from "@/lib/types";
+import { apiFetch } from "@/lib/client-api";
+import { describeError } from "@/lib/error-messages";
+import type { ServiceResponse, StaffResponse, UpdateStaffRequest } from "@/lib/types";
 
 import { ManageStaffServicesModal } from "./ManageStaffServicesModal";
 import { StaffFormModal } from "./StaffFormModal";
@@ -23,6 +26,9 @@ export function StaffClient({ initialStaff, activeServices, loadError }: StaffCl
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<StaffResponse | null>(null);
   const [managingServicesFor, setManagingServicesFor] = useState<StaffResponse | null>(null);
+  const [pendingDeactivate, setPendingDeactivate] = useState<StaffResponse | null>(null);
+  const [deactivating, setDeactivating] = useState(false);
+  const [toggleError, setToggleError] = useState<string | null>(null);
 
   function openCreate() {
     setEditing(null);
@@ -41,6 +47,28 @@ export function StaffClient({ initialStaff, activeServices, loadError }: StaffCl
     });
     setFormOpen(false);
     router.refresh();
+  }
+
+  // Mismo patrón que ServicesClient::confirmDeactivate — confirmación
+  // explícita vía ConfirmDialog antes de PATCH is_active=false, y el error
+  // (si lo hay) se muestra DENTRO del modal (prop `error`), nunca detrás.
+  async function confirmDeactivate() {
+    if (!pendingDeactivate) return;
+    setDeactivating(true);
+    setToggleError(null);
+    try {
+      const updated = await apiFetch<StaffResponse>(`/staff/${pendingDeactivate.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ is_active: false } satisfies UpdateStaffRequest),
+      });
+      setStaff((current) => current.map((s) => (s.id === updated.id ? updated : s)));
+      setPendingDeactivate(null);
+      router.refresh();
+    } catch (err) {
+      setToggleError(describeError(err));
+    } finally {
+      setDeactivating(false);
+    }
   }
 
   return (
@@ -101,6 +129,18 @@ export function StaffClient({ initialStaff, activeServices, loadError }: StaffCl
                       >
                         Editar
                       </button>
+                      {person.is_active && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setToggleError(null);
+                            setPendingDeactivate(person);
+                          }}
+                          className="cursor-pointer text-sm font-medium text-danger hover:text-red-700"
+                        >
+                          Desactivar
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -125,6 +165,21 @@ export function StaffClient({ initialStaff, activeServices, loadError }: StaffCl
         onSaved={() => {
           setManagingServicesFor(null);
           router.refresh();
+        }}
+      />
+
+      <ConfirmDialog
+        open={pendingDeactivate !== null}
+        title="Desactivar profesional"
+        description={`"${pendingDeactivate?.full_name}" dejará de estar disponible para nuevas citas. Esta acción se puede revertir editándolo de nuevo.`}
+        confirmLabel="Desactivar"
+        danger
+        loading={deactivating}
+        error={toggleError}
+        onConfirm={confirmDeactivate}
+        onCancel={() => {
+          setPendingDeactivate(null);
+          setToggleError(null);
         }}
       />
     </div>

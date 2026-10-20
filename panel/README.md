@@ -12,7 +12,7 @@ nuevo para esto.
 |---|---|
 | `/login` | Login por email+password contra `POST /api/v1/auth/login`. |
 | `/services` | CRUD de servicios + soft-delete (desactivar) con confirmacion. |
-| `/staff` | CRUD de profesionales + asignacion de servicios por profesional. |
+| `/staff` | CRUD de profesionales + asignacion de servicios por profesional + soft-delete (desactivar) con confirmacion — mismo patron que `/services`. |
 | `/appointments` | Solo lectura, paginacion por cursor, filtros de estado/fecha. |
 | `/settings` | Toggles de `reminders_24h_enabled` / `reminders_2h_enabled`. |
 
@@ -108,8 +108,11 @@ npm run e2e           # Playwright (smoke test real contra backend+panel)
 - **Componentes** (`tests/*.test.tsx`, Vitest + React Testing Library +
   jsdom): formulario de login (muestra el error genérico en 401, redirige
   en 200), lista de servicios (renderiza, muestra el 409 de "tiene citas
-  activas" al desactivar), toggle de recordatorios (optimista + revierte
-  en error).
+  activas" al desactivar), lista de profesionales (renderiza, botón
+  "Desactivar" solo si está activo, error del PATCH visible dentro del
+  modal de confirmación), `ConfirmDialog` (el prop `error` se renderiza
+  dentro del diálogo, nunca como alerta aparte), toggle de recordatorios
+  (optimista + revierte en error).
 - **E2E** (`e2e/*.spec.ts`, Playwright): smoke test real — backend real
   (Postgres desechable local, mismo patrón que
   `tests/integration/conftest.py` de la raíz del repo) + panel en modo

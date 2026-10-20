@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 
 import { Button } from "./Button";
+import { ErrorBanner } from "./ErrorBanner";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -12,6 +13,12 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   danger?: boolean;
   loading?: boolean;
+  /** Error de la última confirmación fallida (ej. un 409 al intentar
+   * desactivar). Se renderiza DENTRO del modal — el foco del usuario está
+   * aquí mientras el diálogo está abierto, así que un error mostrado
+   * detrás del overlay (en la página) nunca llega a verse. `null`/`undefined`
+   * = sin error, no se muestra nada. */
+  error?: string | null;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -30,6 +37,7 @@ export function ConfirmDialog({
   cancelLabel = "Cancelar",
   danger = false,
   loading = false,
+  error = null,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
@@ -63,6 +71,11 @@ export function ConfirmDialog({
           {title}
         </h2>
         <p className="mt-2 text-sm text-text-muted">{description}</p>
+        {error && (
+          <div className="mt-4">
+            <ErrorBanner message={error} />
+          </div>
+        )}
         <div className="mt-6 flex justify-end gap-3">
           <Button ref={cancelRef} type="button" variant="secondary" onClick={onCancel}>
             {cancelLabel}
