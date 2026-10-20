@@ -20,6 +20,11 @@ from sqlalchemy import text
 from app.config import settings
 from infrastructure.db.session import engine
 from infrastructure.logging_config import configure_json_logging
+from interfaces.http.admin.appointments_router import router as admin_appointments_router
+from interfaces.http.admin.auth_router import router as admin_auth_router
+from interfaces.http.admin.reminders_router import router as admin_reminders_router
+from interfaces.http.admin.services_router import router as admin_services_router
+from interfaces.http.admin.staff_router import router as admin_staff_router
 from interfaces.http.webhooks.calcom_webhook import router as calcom_webhook_router
 from interfaces.http.webhooks.whatsapp_webhook import router as whatsapp_webhook_router
 
@@ -56,6 +61,17 @@ def create_app() -> FastAPI:
 
     app.include_router(calcom_webhook_router)
     app.include_router(whatsapp_webhook_router)
+
+    # RFC-009: API admin que consume el panel Next.js (futuro) — montada
+    # siempre (a diferencia del router de onboarding de abajo, que es
+    # interno y requiere flag+key explícitos). Cada router scopea TODO por
+    # business_id de la sesión vía require_session, nunca por un id que
+    # mande el cliente.
+    app.include_router(admin_auth_router)
+    app.include_router(admin_services_router)
+    app.include_router(admin_staff_router)
+    app.include_router(admin_appointments_router)
+    app.include_router(admin_reminders_router)
 
     if settings.internal_api_enabled:
         # Fail-fast: pedir habilitar el router de onboarding sin configurar

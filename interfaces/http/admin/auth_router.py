@@ -1,0 +1,128 @@
+"""RFC-009: `POST /api/v1/auth/login` | `/logout`, `GET /api/v1/auth/me`.
+
+Auth por cookie de sesión httpOnly+Secure+SameSite=Lax, sesión
+server-side (decisión ya tomada: NUNCA JWT en localStorage) — toda la
+lógica vive en `application/auth_service.py`; este router es delgado:
+valida el payload, delega, y traduce el resultado a la cookie HTTP + el
+código de estado.
+
+⚠️ `SameSite=Lax` exige que el panel y esta API compartan el mismo origen
+(vía reverse proxy) para v1 — ya decidido, documentado, NO se implementa
+CSRF token todavía (eso es una decisión explícita de alcance de esta
+tarea, no un olvido).
+"""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from application import auth_service
+from domain.errors import InvalidCredentialsError, RateLimitExceededError
+from infrastructure.db.models import BusinessProfile
+from interfaces.http.admin.dependencies import require_session
+from interfaces.http.dependencies import get_session
+
+router = APIRouter(prefix="/api/v1/auth", tags=["admin-auth"])
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class LoginResponse(BaseModel):
+    business_id: UUID
+    business_name: str
+
+
+class MeResponse(BaseModel):
+    business_id: UUID
+    business_name: str
+    owner_contact_email: str | None
+
+
+def _client_ip(request: Request) -> str:
+    # `request.client` puede ser None en algunos transports de test; nunca
+    # en producción detrás de un servidor HTTP real.
+    return request.client.host if request.client else "unknown"
+
+
+def _set_session_cookie(response: Response, raw_token: str) -> None:
+    response.set_cookie(
+        key=auth_service.SESSION_COOKIE_NAME,
+        value=raw_token,
+        max_age=int(auth_service.SESSION_TTL.total_seconds()),
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        path="/",
+    )
+
+
+@router.post("/login", response_model=LoginResponse)
+async def login(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    session: AsyncSession = Depends(get_session),
+) -> LoginResponse:
+    key = auth_service.rate_limit_key(client_ip=_client_ip(request), email=payload.email)
+
+    try:
+        auth_service.login_rate_limiter.check(key)
+    except RateLimitExceededError:
+        raise HTTPException(status_code=429, detail="too_many_attempts") from None
+
+    try:
+        authenticated = await auth_service.authenticate(
+            session, email=payload.email, password=payload.password
+        )
+    except InvalidCredentialsError:
+        auth_service.login_rate_limiter.record_failure(key)
+        # 401 genérico — nunca revela si el email existe (ver docstring de
+        # application/auth_service.py::authenticate).
+        raise HTTPException(status_code=401, detail="invalid_credentials") from None
+
+    auth_service.login_rate_limiter.reset(key)
+    raw_token = await auth_service.create_session(session, authenticated.admin_user_id)
+    _set_session_cookie(response, raw_token)
+
+    return LoginResponse(
+        business_id=authenticated.business_id, business_name=authenticated.business_name
+    )
+
+
+@router.post("/logout", status_code=204)
+async def logout(
+    request: Request,
+    response: Response,
+    session: AsyncSession = Depends(get_session),
+) -> None:
+    raw_token = request.cookies.get(auth_service.SESSION_COOKIE_NAME)
+    if raw_token:
+        await auth_service.delete_session(session, raw_token)
+    response.delete_cookie(auth_service.SESSION_COOKIE_NAME, path="/")
+
+
+@router.get("/me", response_model=MeResponse)
+async def me(
+    business_id: UUID = Depends(require_session),
+    session: AsyncSession = Depends(get_session),
+) -> MeResponse:
+    business = await session.get(BusinessProfile, business_id)
+    if business is None:
+        # No debería pasar: require_session ya resolvió este business_id
+        # desde una sesión viva (ver docstring de ese módulo). Tratarlo
+        # como no-autorizado es más seguro que un 500 sin contexto.
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    owner_contact_email = await auth_service.get_owner_contact_email(session, business_id)
+    return MeResponse(
+        business_id=business.id,
+        business_name=business.name,
+        owner_contact_email=owner_contact_email,
+    )
