@@ -352,3 +352,75 @@ async def seed_customer(
         business_id,
         f"+57300{uuid.uuid4().int % 10_000_000:07d}",
     )
+
+
+# --------------------------------------------------------------------- #
+# RFC-009: helpers reusables por tests/integration/test_admin_*.py — un
+# solo lugar para "crear un business_profile + admin_user con password
+# hasheado" y "montar la app admin completa con el DB override", mismo
+# motivo que seed_business_staff_service arriba (varios módulos de test lo
+# necesitan, una sola fuente de verdad en vez de duplicarlo).
+# --------------------------------------------------------------------- #
+
+
+async def seed_business_with_admin(
+    session_factory: "async_sessionmaker",  # noqa: F821
+    *,
+    password: str = "contraseña-super-segura-123",
+    role: str = "owner",
+) -> tuple["uuid.UUID", "uuid.UUID", str]:  # noqa: F821
+    """Crea un `business_profile` + su `admin_user` (password hasheado con
+    argon2, igual que `interfaces/http/internal/onboarding_router.py`) vía
+    ORM, sin pasar por el router de login — los tests de login/logout
+    necesitan la fila YA creada de antemano para poder loguearse contra
+    ella. Devuelve `(business_id, admin_user_id, email)`."""
+    import uuid
+
+    from argon2 import PasswordHasher
+
+    from infrastructure.db.models import AdminUser, BusinessProfile
+
+    email = f"owner-{uuid.uuid4()}@example.com"
+    async with session_factory() as session:
+        business = BusinessProfile(name=f"Test Biz {uuid.uuid4()}")
+        session.add(business)
+        await session.flush()
+        admin = AdminUser(
+            business_id=business.id,
+            email=email,
+            password_hash=PasswordHasher().hash(password),
+            role=role,
+        )
+        session.add(admin)
+        await session.commit()
+        return business.id, admin.id, email
+
+
+def build_admin_app(session_factory: "async_sessionmaker") -> "FastAPI":  # noqa: F821
+    """App FastAPI con TODOS los routers de `interfaces/http/admin/`
+    montados y `get_session` sobrescrito al cluster desechable de test —
+    mismo patrón que `_build_app` de
+    `tests/integration/test_onboarding_router.py`, pero compartido aquí
+    porque ahora son 5 módulos de test los que necesitan la misma app."""
+    from fastapi import FastAPI
+
+    from interfaces.http.admin.appointments_router import router as appointments_router
+    from interfaces.http.admin.auth_router import router as auth_router
+    from interfaces.http.admin.reminders_router import router as reminders_router
+    from interfaces.http.admin.services_router import router as services_router
+    from interfaces.http.admin.staff_router import router as staff_router
+    from interfaces.http.dependencies import get_session
+
+    app = FastAPI()
+    app.include_router(auth_router)
+    app.include_router(services_router)
+    app.include_router(staff_router)
+    app.include_router(appointments_router)
+    app.include_router(reminders_router)
+
+    async def _override_get_session():
+        async with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_session] = _override_get_session
+    return app

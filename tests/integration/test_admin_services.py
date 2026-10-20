@@ -1,0 +1,308 @@
+"""RFC-009: `interfaces/http/admin/services_router.py` contra Postgres
+real. Cubre los invariantes frágiles del contrato de `services`:
+
+- ownership real (404 único, sin distinguir "no existe" de "no es tuyo");
+- soft-delete SIEMPRE (`DELETE` nunca borra la fila, solo `is_active=false`);
+- el 409 de "único servicio activo con citas pending_provider/confirmed
+  que lo referencian" — y que NO dispara si hay OTRO servicio activo
+  disponible, o si las citas que lo referencian ya no están
+  pending_provider/confirmed.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from application.auth_service import SESSION_COOKIE_NAME
+from infrastructure.db.models import Service
+from tests.integration.conftest import build_admin_app, seed_business_with_admin
+
+pytestmark = pytest.mark.integration
+
+_PASSWORD = "contraseña-super-segura-123"
+
+
+async def _login_cookies(client: TestClient, email: str, password: str = _PASSWORD) -> dict:
+    response = client.post("/api/v1/auth/login", json={"email": email, "password": password})
+    assert response.status_code == 200, response.text
+    return {SESSION_COOKIE_NAME: response.cookies[SESSION_COOKIE_NAME]}
+
+
+async def _insert_appointment(
+    conn: "asyncpg.Connection",  # noqa: F821
+    *,
+    business_id: uuid.UUID,
+    staff_id: uuid.UUID,
+    customer_id: uuid.UUID,
+    service_id: uuid.UUID,
+    status: str,
+    starts_at: datetime,
+) -> uuid.UUID:
+    return await conn.fetchval(
+        "INSERT INTO appointments "
+        "(business_id, staff_id, customer_id, service_id, starts_at, ends_at, status) "
+        "VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id",
+        business_id,
+        staff_id,
+        customer_id,
+        service_id,
+        starts_at,
+        starts_at + timedelta(minutes=30),
+        status,
+    )
+
+
+async def test_create_and_list_services(session_factory: async_sessionmaker) -> None:
+    _business_id, _admin_id, email = await seed_business_with_admin(
+        session_factory, password=_PASSWORD
+    )
+    app = build_admin_app(session_factory)
+
+    with TestClient(app) as client:
+        cookies = await _login_cookies(client, email)
+        create = client.post(
+            "/api/v1/services",
+            json={"name": "Corte de cabello", "duration_minutes": 30, "price_cents": 2000000},
+            cookies=cookies,
+        )
+        assert create.status_code == 201, create.text
+
+        listing = client.get("/api/v1/services", cookies=cookies)
+
+    assert listing.status_code == 200
+    names = [s["name"] for s in listing.json()]
+    assert "Corte de cabello" in names
+
+
+async def test_list_excludes_inactive_unless_include_inactive(
+    session_factory: async_sessionmaker,
+) -> None:
+    _business_id, _admin_id, email = await seed_business_with_admin(
+        session_factory, password=_PASSWORD
+    )
+    app = build_admin_app(session_factory)
+
+    with TestClient(app) as client:
+        cookies = await _login_cookies(client, email)
+        created = client.post(
+            "/api/v1/services",
+            json={"name": "Manicure", "duration_minutes": 45},
+            cookies=cookies,
+        ).json()
+        service_id = created["id"]
+
+        deactivated = client.patch(
+            f"/api/v1/services/{service_id}", json={"is_active": False}, cookies=cookies
+        )
+        assert deactivated.status_code == 200
+
+        default_listing = client.get("/api/v1/services", cookies=cookies).json()
+        full_listing = client.get(
+            "/api/v1/services?include_inactive=true", cookies=cookies
+        ).json()
+
+    assert service_id not in [s["id"] for s in default_listing]
+    assert service_id in [s["id"] for s in full_listing]
+
+
+async def test_cannot_update_or_delete_another_business_service(
+    session_factory: async_sessionmaker,
+) -> None:
+    _biz_a, _admin_a, email_a = await seed_business_with_admin(
+        session_factory, password=_PASSWORD
+    )
+    _biz_b, _admin_b, email_b = await seed_business_with_admin(
+        session_factory, password=_PASSWORD
+    )
+    app = build_admin_app(session_factory)
+
+    with TestClient(app) as client:
+        cookies_a = await _login_cookies(client, email_a)
+        service = client.post(
+            "/api/v1/services",
+            json={"name": "Servicio de A", "duration_minutes": 20},
+            cookies=cookies_a,
+        ).json()
+
+        cookies_b = await _login_cookies(client, email_b)
+        update_attempt = client.patch(
+            f"/api/v1/services/{service['id']}",
+            json={"name": "secuestrado por B"},
+            cookies=cookies_b,
+        )
+        delete_attempt = client.delete(
+            f"/api/v1/services/{service['id']}", cookies=cookies_b
+        )
+
+    assert update_attempt.status_code == 404
+    assert delete_attempt.status_code == 404
+
+
+async def test_delete_is_soft_never_removes_the_row(
+    session_factory: async_sessionmaker,
+) -> None:
+    _business_id, _admin_id, email = await seed_business_with_admin(
+        session_factory, password=_PASSWORD
+    )
+    app = build_admin_app(session_factory)
+
+    with TestClient(app) as client:
+        cookies = await _login_cookies(client, email)
+        service = client.post(
+            "/api/v1/services",
+            json={"name": "Barba", "duration_minutes": 15},
+            cookies=cookies,
+        ).json()
+
+        delete_response = client.delete(
+            f"/api/v1/services/{service['id']}", cookies=cookies
+        )
+
+    assert delete_response.status_code == 204
+
+    async with session_factory() as session:
+        row = await session.get(Service, uuid.UUID(service["id"]))
+        assert row is not None  # la fila sigue ahí.
+        assert row.is_active is False
+
+
+async def test_409_when_deactivating_the_only_active_service_with_live_appointments(
+    session_factory: async_sessionmaker, db_conn: "asyncpg.Connection"  # noqa: F821
+) -> None:
+    business_id, _admin_id, email = await seed_business_with_admin(
+        session_factory, password=_PASSWORD
+    )
+    app = build_admin_app(session_factory)
+
+    with TestClient(app) as client:
+        cookies = await _login_cookies(client, email)
+        service = client.post(
+            "/api/v1/services",
+            json={"name": "Único servicio", "duration_minutes": 30},
+            cookies=cookies,
+        ).json()
+
+        staff_id = await db_conn.fetchval(
+            "INSERT INTO staff (business_id, full_name) VALUES ($1, 'Staff') RETURNING id",
+            business_id,
+        )
+        customer_id = await db_conn.fetchval(
+            "INSERT INTO customers (business_id, whatsapp_phone) VALUES ($1, $2) RETURNING id",
+            business_id,
+            f"+57300{uuid.uuid4().int % 10_000_000:07d}",
+        )
+        await _insert_appointment(
+            db_conn,
+            business_id=business_id,
+            staff_id=staff_id,
+            customer_id=customer_id,
+            service_id=uuid.UUID(service["id"]),
+            status="confirmed",
+            starts_at=datetime.now(timezone.utc) + timedelta(days=1),
+        )
+
+        conflict = client.patch(
+            f"/api/v1/services/{service['id']}", json={"is_active": False}, cookies=cookies
+        )
+
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"] == "service_has_active_appointments"
+
+
+async def test_no_409_when_another_active_service_still_exists(
+    session_factory: async_sessionmaker, db_conn: "asyncpg.Connection"  # noqa: F821
+) -> None:
+    business_id, _admin_id, email = await seed_business_with_admin(
+        session_factory, password=_PASSWORD
+    )
+    app = build_admin_app(session_factory)
+
+    with TestClient(app) as client:
+        cookies = await _login_cookies(client, email)
+        service_1 = client.post(
+            "/api/v1/services",
+            json={"name": "Servicio 1", "duration_minutes": 30},
+            cookies=cookies,
+        ).json()
+        client.post(
+            "/api/v1/services",
+            json={"name": "Servicio 2", "duration_minutes": 30},
+            cookies=cookies,
+        )
+
+        staff_id = await db_conn.fetchval(
+            "INSERT INTO staff (business_id, full_name) VALUES ($1, 'Staff') RETURNING id",
+            business_id,
+        )
+        customer_id = await db_conn.fetchval(
+            "INSERT INTO customers (business_id, whatsapp_phone) VALUES ($1, $2) RETURNING id",
+            business_id,
+            f"+57300{uuid.uuid4().int % 10_000_000:07d}",
+        )
+        await _insert_appointment(
+            db_conn,
+            business_id=business_id,
+            staff_id=staff_id,
+            customer_id=customer_id,
+            service_id=uuid.UUID(service_1["id"]),
+            status="confirmed",
+            starts_at=datetime.now(timezone.utc) + timedelta(days=1),
+        )
+
+        # Hay un SEGUNDO servicio activo (service_2) -> no se cumple "es el
+        # ÚNICO activo" -> debe permitirse desactivar service_1 aunque
+        # tenga una cita confirmed.
+        response = client.patch(
+            f"/api/v1/services/{service_1['id']}", json={"is_active": False}, cookies=cookies
+        )
+
+    assert response.status_code == 200
+    assert response.json()["is_active"] is False
+
+
+async def test_no_409_when_appointments_are_already_cancelled(
+    session_factory: async_sessionmaker, db_conn: "asyncpg.Connection"  # noqa: F821
+) -> None:
+    business_id, _admin_id, email = await seed_business_with_admin(
+        session_factory, password=_PASSWORD
+    )
+    app = build_admin_app(session_factory)
+
+    with TestClient(app) as client:
+        cookies = await _login_cookies(client, email)
+        service = client.post(
+            "/api/v1/services",
+            json={"name": "Único servicio", "duration_minutes": 30},
+            cookies=cookies,
+        ).json()
+
+        staff_id = await db_conn.fetchval(
+            "INSERT INTO staff (business_id, full_name) VALUES ($1, 'Staff') RETURNING id",
+            business_id,
+        )
+        customer_id = await db_conn.fetchval(
+            "INSERT INTO customers (business_id, whatsapp_phone) VALUES ($1, $2) RETURNING id",
+            business_id,
+            f"+57300{uuid.uuid4().int % 10_000_000:07d}",
+        )
+        await _insert_appointment(
+            db_conn,
+            business_id=business_id,
+            staff_id=staff_id,
+            customer_id=customer_id,
+            service_id=uuid.UUID(service["id"]),
+            status="cancelled",  # no cuenta para el 409
+            starts_at=datetime.now(timezone.utc) + timedelta(days=1),
+        )
+
+        response = client.patch(
+            f"/api/v1/services/{service['id']}", json={"is_active": False}, cookies=cookies
+        )
+
+    assert response.status_code == 200

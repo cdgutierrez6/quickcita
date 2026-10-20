@@ -318,7 +318,7 @@ Logging JSON estructurado sin dependencia nueva
 estándar). `infrastructure/alerting.py::send_alert_email` (SMTP simple,
 nunca lanza — ver `tests/test_alerting.py`).
 
-### Gaps abiertos de esta tarea (señalados, no resueltos por decisión unilateral)
+### Gaps abiertos de esa tarea (señalados, no resueltos por decisión unilateral)
 
 - **El cron/scheduler real** que invoque `reconcile_pending_appointments` y
   `send_due_reminders` periódicamente (RFC-008b) **no se implementó** — solo
@@ -331,9 +331,84 @@ nunca lanza — ver `tests/test_alerting.py`).
 - `CalComClient`/`CalComWebhookVerifier` **no probados contra una cuenta
   real de Cal.com** — ver los docstrings de ambos módulos para el detalle
   exacto de qué se asumió y qué hay que confirmar primero.
-- `middleware/`: auth de `admin_users` para endpoints protegidos más allá
-  del internal API key, rate limiting, correlation id — no cubierto.
+- ~~`middleware/`: auth de `admin_users` para endpoints protegidos más allá
+  del internal API key~~ — resuelto por RFC-009 (ver abajo), vía
+  `interfaces/http/admin/` + sesión por cookie, no vía `middleware/`.
+  Rate limiting y correlation id siguen sin cubrir fuera de login.
 - Revisión de `tech-lead-senior` + `senior-security-auditor` +
   `senior-qa-engineer` en paralelo → `llm-judge` sobre este código (REGLA
   #3) — no se corrió en esta tarea, que fue específicamente la
   implementación de `backend-senior`.
+
+## RFC-009 — API admin para el panel Next.js (esta tarea)
+
+`interfaces/http/admin/` — la API que un panel de administración (Next.js,
+todavía no construido) va a consumir. No reemplaza nada existente, es
+puramente aditivo.
+
+**Auth (`auth_router.py` + `application/auth_service.py`)**: sesión
+server-side por cookie `httpOnly+Secure+SameSite=Lax` — nunca JWT en
+localStorage. El valor de la cookie es un token aleatorio
+(`secrets.token_urlsafe`); solo su hash sha256 se persiste en la nueva
+tabla `admin_sessions` (migración `0002`), nunca el token crudo. TTL de 7
+días, renovado en cada request autenticado ("sliding session"). `POST
+/api/v1/auth/login` responde 401 genérico tanto si el email no existe
+como si la contraseña no coincide (nunca se distingue), y aplica un rate
+limit **v1-simple en memoria** por `IP+email` (`LoginRateLimiter`) — NO
+sirve si el proceso escala horizontalmente; documentado como limitación
+conocida, no un descuido (migrarlo a un store compartido como Redis es
+trabajo futuro). `POST /logout` borra la fila de `admin_sessions`, no solo
+la cookie. `GET /me` devuelve el email del `admin_user` con `role='owner'`
+del negocio (`owner_contact_email`), no el del admin actualmente logueado
+— es un dato del negocio, no de la sesión.
+
+**`require_session` (`interfaces/http/admin/dependencies.py`)**: la
+dependencia de FastAPI que TODOS los routers de este paquete usan para
+resolver `business_id` — siempre desde la cookie vía `admin_sessions` →
+`admin_users`, nunca de un parámetro que mande el cliente (mismo principio
+ya aplicado en todo el repo con webhooks/onboarding).
+
+**`services_router.py` + `application/services_catalog_service.py`**:
+CRUD de `services` con ownership real (404 único, sin distinguir "no
+existe" de "no es tuyo") y soft-delete siempre (`DELETE` nunca borra la
+fila). Regla de negocio nueva: 409 si se desactiva el ÚNICO servicio
+activo de un negocio mientras todavía tiene citas
+`pending_provider`/`confirmed` que lo referencian.
+
+**`staff_router.py` + `application/staff_service.py`**: CRUD de `staff`
+(mismo ownership real) + `GET`/`PUT /staff/{id}/services` para
+`staff_services`. El `PUT` es un reemplazo "todo o nada": si algún
+`service_id` pertenece a otro negocio, se rechaza completo (404) sin
+tocar ninguna fila, ni siquiera las válidas.
+
+**`appointments_router.py` + `application/appointments_service.py`**:
+`GET /api/v1/appointments` **solo lectura** (el panel no reemplaza a
+Cal.com) con paginación por CURSOR (keyset sobre `(starts_at, id)`, nunca
+OFFSET). Se agregó el índice `idx_appointments_business_starts` (migración
+`0002`) — es el primer patrón de acceso que filtra `appointments`
+directamente por `business_id`.
+
+**`reminders_router.py`**: `GET`/`PATCH /api/v1/reminders/settings` sobre
+2 columnas nuevas de `business_profile` (`reminders_24h_enabled`,
+`reminders_2h_enabled`, migración `0002`, `DEFAULT TRUE`). Deliberadamente
+sin módulo en `application/` — es un CRUD trivial de 2 booleanos, no
+amerita una capa de orquestación. **Importante**: estos flags todavía NO
+frenan el envío real en `application/reminder_service.py` — cablear la
+aplicación del flag es trabajo futuro, fuera del alcance de esta tarea.
+
+### Gaps abiertos de RFC-009
+
+- **El panel Next.js que consume esta API no existe todavía** — esta
+  tarea es solo el backend.
+- **CSRF**: `SameSite=Lax` cubre la mayoría de los casos para v1, pero
+  exige que panel y API compartan origen (reverse proxy). Sin token CSRF
+  explícito todavía — decisión de alcance ya tomada para v1, no un olvido.
+- **Rate limiting de login**: en memoria, por proceso — ver el docstring
+  de `LoginRateLimiter`. Se degrada si el servicio corre en más de una
+  instancia.
+- **`reminders_24h_enabled`/`reminders_2h_enabled` son solo preferencia,
+  todavía no aplicación** — ver nota en `reminders_router.py`.
+- Mismo gap de siempre: revisión en paralelo de
+  `tech-lead-senior`/`senior-security-auditor`/`senior-qa-engineer` →
+  `llm-judge` no se corrió en esta tarea (fue específicamente
+  `backend-senior`).
