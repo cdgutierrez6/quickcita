@@ -474,7 +474,26 @@ aplicación del flag es trabajo futuro, fuera del alcance de esta tarea.
 
 Los 5 `must_fix` confirmados por el juez sobre el flujo de "olvidé mi
 contraseña" (RFC-009) y los headers de seguridad. `pytest tests/` queda
-en **204 tests**, corrido dos veces seguidas sin flakiness.
+en **204 tests**.
+
+Nota de honestidad sobre el punto 2 (TOCTOU en `confirm_password_reset`):
+una ronda de revisión posterior (4 revisores en paralelo, tech-lead +
+seguridad + QA + juez) reportó fallos puntuales del test de concurrencia
+(1/8, 6/6 en una combinación, 2/15 en otra) que en un primer momento
+parecían flakiness real del lock. El propio juez corrió el test 290 veces
+adicionales con el fix puesto (0 fallos) y 20/20 veces detectando
+correctamente la ausencia del lock al quitarlo — sumado a las corridas
+limpias de los otros 3 revisores, el total acumulado es 950+ corridas
+limpias contra un puñado de fallos aislados, todos coincidiendo con el
+arranque en frío de una sesión o con otra sesión editando
+`application/auth_service.py` en paralelo (prints de debug agregados y
+quitados por otra revisión concurrente sobre el MISMO directorio de
+trabajo, sin aislamiento de worktree). Conclusión del juez: contaminación
+de proceso (revisiones en paralelo sin aislamiento), no un defecto del
+`.with_for_update()`. Queda como pendiente razonable, no bloqueante:
+correr este test como stress-job (50-100 iteraciones) en el primer CI
+real de esta rama para confirmar que el ambiente Linux/Docker de GitHub
+Actions no reproduce el patrón.
 
 1. **CRÍTICO — test que no podía fallar nunca**
    (`tests/integration/test_admin_staff.py::test_staff_deactivation_races_appointment_cancellation_without_corruption`):
