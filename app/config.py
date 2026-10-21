@@ -106,6 +106,17 @@ class Settings(BaseSettings):
     smtp_use_tls: bool = True
     alert_email_to: str | None = None
 
+    # --- Hardening: flujo de "olvidé mi contraseña" ---------------------
+    # Origen público del panel Next.js — `interfaces/http/admin/
+    # auth_router.py::request_password_reset` lo usa para armar el link
+    # `{panel_base_url}/reset-password?token=...` que
+    # `infrastructure/email.py::send_password_reset_email` manda. Default
+    # de dev local (mismo puerto que `panel/package.json::dev`, 3000);
+    # EN PRODUCCIÓN debe configurarse al dominio público real del panel —
+    # con el default de dev, el link enviado en producción apuntaría a
+    # localhost y nunca funcionaría para el usuario.
+    panel_base_url: str = "http://localhost:3000"
+
     @field_validator("quickcita_master_key")
     @classmethod
     def _validate_master_key(cls, value: str) -> str:

@@ -77,6 +77,27 @@ class ServiceHasActiveAppointmentsError(DomainError):
     `application/services_catalog_service.py::update_service`."""
 
 
+class PasswordResetTokenInvalidError(DomainError):
+    """El token de `POST /api/v1/auth/password-reset/confirm` no existe,
+    ya expiró, o ya se usó — se traduce a HTTP 400 genérico. Igual
+    principio que `InvalidCredentialsError`: nunca se distingue CUÁL de
+    las tres condiciones falló (filtrar eso ayudaría a un atacante a
+    saber si un token es "casi válido" — p. ej. expiró vs. nunca existió)."""
+
+
+class StaffHasActiveAppointmentsError(DomainError):
+    """Se intentó desactivar un `staff` que todavía tiene citas
+    `pending_provider`/`confirmed` que lo referencian. Se traduce a HTTP
+    409 — ver `application/staff_service.py::update_staff`.
+
+    A diferencia de `ServiceHasActiveAppointmentsError`, esta regla NO
+    depende de si es el único staff activo del negocio: cualquier staff
+    con citas vivas referenciándolo se rechaza, sin importar cuántos
+    otros profesionales activos tenga el negocio (un profesional con una
+    cita confirmada mañana no puede desaparecer del panel aunque el
+    negocio tenga 10 profesionales más)."""
+
+
 class ExternalProviderError(DomainError):
     """Un proveedor externo (Cal.com, WhatsApp) falló de forma no recuperable
     dentro de los reintentos permitidos.

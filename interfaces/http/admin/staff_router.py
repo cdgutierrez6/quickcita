@@ -15,7 +15,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from application import staff_service as staff_app
-from domain.errors import ServiceNotFoundError, StaffNotFoundError
+from domain.errors import (
+    ServiceNotFoundError,
+    StaffHasActiveAppointmentsError,
+    StaffNotFoundError,
+)
 from interfaces.http.admin.dependencies import require_session
 from interfaces.http.admin.schemas import ServiceResponse, StaffResponse
 from interfaces.http.dependencies import get_session
@@ -84,6 +88,10 @@ async def update_staff(
         )
     except StaffNotFoundError:
         raise HTTPException(status_code=404, detail="not_found") from None
+    except StaffHasActiveAppointmentsError:
+        raise HTTPException(
+            status_code=409, detail="staff_has_active_appointments"
+        ) from None
     return StaffResponse.model_validate(staff)
 
 

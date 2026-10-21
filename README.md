@@ -469,3 +469,101 @@ aplicación del flag es trabajo futuro, fuera del alcance de esta tarea.
   tests/test_login_rate_limiter.py tests/test_appointments_cursor.py` si
   se agrega algún test más — esta cifra es la que estaba desactualizada,
   no un dato que se pueda fijar una vez y olvidar.
+
+### Hardening post-juez: 5 must_fix de la rama `feature/hardening-4-items`
+
+Los 5 `must_fix` confirmados por el juez sobre el flujo de "olvidé mi
+contraseña" (RFC-009) y los headers de seguridad. `pytest tests/` queda
+en **204 tests**.
+
+Nota de honestidad sobre el punto 2 (TOCTOU en `confirm_password_reset`):
+una ronda de revisión posterior (4 revisores en paralelo, tech-lead +
+seguridad + QA + juez) reportó fallos puntuales del test de concurrencia
+(1/8, 6/6 en una combinación, 2/15 en otra) que en un primer momento
+parecían flakiness real del lock. El propio juez corrió el test 290 veces
+adicionales con el fix puesto (0 fallos) y 20/20 veces detectando
+correctamente la ausencia del lock al quitarlo — sumado a las corridas
+limpias de los otros 3 revisores, el total acumulado es 950+ corridas
+limpias contra un puñado de fallos aislados, todos coincidiendo con el
+arranque en frío de una sesión o con otra sesión editando
+`application/auth_service.py` en paralelo (prints de debug agregados y
+quitados por otra revisión concurrente sobre el MISMO directorio de
+trabajo, sin aislamiento de worktree). Conclusión del juez: contaminación
+de proceso (revisiones en paralelo sin aislamiento), no un defecto del
+`.with_for_update()`. Queda como pendiente razonable, no bloqueante:
+correr este test como stress-job (50-100 iteraciones) en el primer CI
+real de esta rama para confirmar que el ambiente Linux/Docker de GitHub
+Actions no reproduce el patrón.
+
+1. **CRÍTICO — test que no podía fallar nunca**
+   (`tests/integration/test_admin_staff.py::test_staff_deactivation_races_appointment_cancellation_without_corruption`):
+   el `_cancel()` original comiteaba `'cancelled'` de forma
+   incondicional, así que `is_corrupted` era estructuralmente `False`
+   con o sin el `.with_for_update()` de producción (confirmado quitando
+   el lock y viendo el test seguir en verde). Rediseñado para probar el
+   lock EN SÍ: dos sesiones manuales, una mantiene el `FOR UPDATE` real
+   de `staff_service._lock_and_has_active_appointments` abierto sin
+   commit (señalizado con `asyncio.Event`), la otra intenta el mismo
+   `UPDATE` que haría `cancellation_use_case` con un `lock_timeout`
+   corto — debe chocar con `lock_not_available` (55P03). Verificado
+   quitando el `.with_for_update()` de nuevo: el test ahora SÍ falla.
+2. **MAYOR — TOCTOU en `confirm_password_reset`**
+   (`application/auth_service.py`): el `SELECT` de `PasswordResetToken`
+   no tenía `.with_for_update()`, mismo patrón ya corregido en
+   `staff_service.py`/`services_catalog_service.py`. Agregado + test de
+   concurrencia real
+   (`test_concurrent_confirm_with_the_same_token_only_one_succeeds`, dos
+   `POST /password-reset/confirm` concurrentes vía `httpx.AsyncClient`
+   + `ASGITransport` con el MISMO token): exactamente una tiene éxito
+   (204), la otra choca (400); verificado que sin el lock ambas
+   responden 204 (password change ambiguo).
+3. **MEDIO/seguridad — canal de timing en `request_password_reset`**:
+   el envío SMTP (`asyncio.to_thread`) seguía corriendo DENTRO del
+   ciclo request/response — la latencia hasta el 202 delataba si el
+   email existía. Desacoplado con `BackgroundTasks`
+   (`application/auth_service.py::deliver_password_reset_email` +
+   `interfaces/http/admin/auth_router.py`). Test
+   (`test_the_http_response_is_sent_before_the_background_email_delivery_runs`)
+   invoca el ASGI app directo (TestClient/httpx esperan el turno
+   completo, incluidos background tasks, así que no sirven para
+   observar esta distinción) y confirma, con los propios mensajes ASGI,
+   que el cuerpo del 202 termina de enviarse ANTES de que arranque el
+   envío.
+4. **MEDIO/seguridad — solo rate limit por email en password-reset**:
+   agregado `IpRateLimiter` (`application/auth_service.py`,
+   `password_reset_ip_rate_limiter`, 20/hora) espejo del
+   `EmailRateLimiter` existente (5/hora) — cierra que una sola IP
+   escaneara la base completa de emails probando uno distinto en cada
+   intento (el límite por-email nunca se agota si cada email es nuevo).
+   Test
+   (`test_request_is_rate_limited_per_ip_across_different_emails`) +
+   unitarios de `IpRateLimiter` en `tests/test_password_reset_rate_limiter.py`.
+5. **MEDIO/seguridad — `SecurityHeadersMiddleware` ausente en un 500
+   real**: verificado empíricamente que `app.add_middleware(...)`
+   dentro de `create_app()` queda DENTRO de `ServerErrorMiddleware` (la
+   capa que Starlette agrega automáticamente para convertir cualquier
+   excepción no manejada en 500) — un 500 real nunca pasaba por los
+   headers. Cambiado a envolver `app` POR FUERA en `app/main.py`
+   (`app = create_app(); app = SecurityHeadersMiddleware(app, ...)`):
+   `app` deja de ser una instancia de `FastAPI` pero sigue siendo un
+   ASGI callable válido para `uvicorn app.main:app` y `TestClient`. Dos
+   tests nuevos en `tests/test_security_headers.py` prueban el patrón
+   VIEJO (headers ausentes en un 500) y el NUEVO (headers presentes) uno
+   al lado del otro. Re-corrido `scripts/run_e2e.py` completo
+   (Postgres desechable + uvicorn real + Playwright) tras este cambio:
+   2/2 tests E2E del panel siguen en verde.
+
+**Deliberadamente NO tocado en este fix** (fuera del alcance de los 5
+`must_fix` del juez):
+
+- **E2E de Playwright para password-reset** (MEDIO de QA): el smoke
+  test de `panel/e2e/` solo cubre login — el flujo de "olvidé mi
+  contraseña" end-to-end vía navegador real sigue sin cobertura E2E
+  (sí tiene cobertura de integración completa en
+  `tests/integration/test_admin_password_reset.py`).
+- **Invalidación de tokens de reset previos** (LOW): si un admin pide
+  varios resets seguidos sin confirmar ninguno, quedan varias filas
+  `password_reset_tokens` vigentes en paralelo para el mismo
+  `admin_user` — ninguna se invalida al crear la siguiente. Riesgo bajo
+  (cada una sigue expirando sola a la hora, y usar cualquiera invalida
+  TODAS las sesiones), pero sigue como deuda documentada, no resuelta.

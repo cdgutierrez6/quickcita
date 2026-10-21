@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
@@ -70,6 +71,13 @@ export function LoginForm() {
       <Button type="submit" loading={submitting} className="mt-2 w-full">
         {submitting ? "Ingresando..." : "Ingresar"}
       </Button>
+
+      <Link
+        href="/forgot-password"
+        className="text-center text-sm font-medium text-primary hover:text-primary-hover"
+      >
+        ¿Olvidaste tu contraseña?
+      </Link>
     </form>
   );
 }

@@ -28,8 +28,16 @@ from interfaces.http.admin.services_router import router as admin_services_route
 from interfaces.http.admin.staff_router import router as admin_staff_router
 from interfaces.http.webhooks.calcom_webhook import router as calcom_webhook_router
 from interfaces.http.webhooks.whatsapp_webhook import router as whatsapp_webhook_router
+from middleware.security_headers import SecurityHeadersMiddleware
 
 logger = logging.getLogger("quickcita.app")
+
+# Hardening: entornos donde NO se envía Strict-Transport-Security (ver
+# middleware/security_headers.py) porque corren sobre HTTP sin TLS —
+# "development" es el default real de `settings.environment` (ver
+# app/config.py y .env.example); "dev"/"local"/"test" se aceptan también
+# por si algún entorno futuro usa otro de esos nombres equivalentes.
+_NON_TLS_ENVIRONMENTS = frozenset({"development", "dev", "local", "test"})
 
 
 def create_app() -> FastAPI:
@@ -108,4 +116,24 @@ def create_app() -> FastAPI:
     return app
 
 
+# Hardening (hallazgo del security-auditor, MEDIO): `SecurityHeadersMiddleware`
+# ya NO se registra con `app.add_middleware(...)` dentro de `create_app()`.
+# Verificado empíricamente en esta sesión: Starlette monta
+# `ServerErrorMiddleware` (el que convierte cualquier excepción NO
+# manejada en un 500) como la capa MÁS EXTERNA de TODO lo que se agrega
+# con `add_middleware`, así que un 500 real nunca llegaba a pasar por los
+# headers de seguridad — solo las respuestas normales (200/4xx) los
+# tenían. La app se envuelve POR FUERA en su lugar: así
+# `SecurityHeadersMiddleware` queda FUERA de `ServerErrorMiddleware` y ve
+# (y decora) CUALQUIER respuesta, incluida un 500 sin manejar. `app` deja
+# de ser una instancia de `FastAPI` (pasa a ser el ASGI callable que
+# produce este wrapper) — sigue siendo válido para `uvicorn app.main:app`
+# (solo necesita un ASGI3 callable) y para `TestClient(app_main.app)` (el
+# wrapper reenvía el scope "lifespan" sin tocarlo, ver
+# `SecurityHeadersMiddleware.__call__`). Ver
+# `tests/test_security_headers.py::test_headers_appear_on_a_real_500_when_middleware_wraps_the_app_from_outside`.
 app = create_app()
+app = SecurityHeadersMiddleware(
+    app,
+    include_hsts=settings.environment.strip().lower() not in _NON_TLS_ENVIRONMENTS,
+)
